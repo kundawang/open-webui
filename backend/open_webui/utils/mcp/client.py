@@ -26,6 +26,11 @@ from open_webui.utils.mcp.apps import (
     ui_metadata,
     ui_resource_uri,
 )
+from open_webui.utils.mcp.citations import (
+    MCPToolResult,
+    extract_meta_citations,
+    store_mcp_citations,
+)
 from referencing import Registry
 
 log = logging.getLogger(__name__)
@@ -233,12 +238,17 @@ class MCPClient:
 
         return result.model_dump(mode='json', by_alias=True, exclude_none=True)
 
-    async def call_tool(self, function_name: str, function_args: dict) -> list[dict] | MCPAppResult:
+    async def call_tool(self, function_name: str, function_args: dict) -> MCPToolResult | MCPAppResult:
         raw = await self.call_tool_raw(function_name, function_args)
         context = self.normalize_tool_result(raw)
+        # Validate any server-declared citations in this call's context and keep
+        # them behind an unguessable token. Results without the envelope get no
+        # token and keep their previous behavior.
+        citations = extract_meta_citations(raw, self.server_name, function_name)
+        citation_token = store_mcp_citations(citations)
         tool = self.tool_definitions.get(function_name, {})
         if not ui_resource_uri(tool):
-            return context
+            return MCPToolResult(context=context, citation_token=citation_token)
         return MCPAppResult(
             embed={
                 'type': 'mcp_app',
@@ -248,7 +258,7 @@ class MCPClient:
                 'arguments': function_args,
                 'result': raw,
             },
-            context=context,
+            context=MCPToolResult(context=context, citation_token=citation_token),
         )
 
     @staticmethod

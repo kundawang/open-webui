@@ -106,6 +106,7 @@ from open_webui.utils.filter import (
 from open_webui.utils.images.connections import get_requested_image_model
 from open_webui.utils.json_codec import JSONCodec, dumps_bytes
 from open_webui.utils.mcp.apps import MCPAppResult
+from open_webui.utils.mcp.citations import MCPToolResult, citations_to_sources, take_mcp_citations
 from open_webui.utils.memory import (
     add_memory_context,
     memory_context_enabled,
@@ -643,13 +644,25 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
     for source in sources:
         citation_ids = get_citation_ids(source, source_ids)
         for doc, meta, citation_id in zip(source.get('document', []), source.get('metadata', []), citation_ids):
-            src_name = source.get('source', {}).get('name')
-            src_type = source.get('source', {}).get('type')
-            src_rid = source.get('source', {}).get('id') if src_type != 'text' else None
+            src_info = source.get('source', {})
+            src_name = src_info.get('name')
+            src_type = src_info.get('type')
+            src_rid = src_info.get('id') if src_type != 'text' else None
             body = doc if include_content else ''
+            # URL citations expose their validated link explicitly: the whitelist
+            # driving filter_source_metadata may omit url/title, and the model
+            # needs the link to reason about a citable web source.
+            url_attrs = ''
+            if src_type == 'url':
+                url = meta.get('url') or src_info.get('url')
+                if isinstance(url, str) and url:
+                    url_attrs = f' url="{html.escape(url, quote=True)}"'
+                    title = meta.get('title') or src_name
+                    if title:
+                        url_attrs += f' title="{html.escape(str(title), quote=True)}"'
             extra_attrs = ''
             for key, value in filter_source_metadata(meta).items():
-                if key in ('id', 'name', 'resource-type', 'resource-id'):
+                if key in ('id', 'name', 'resource-type', 'resource-id', 'url', 'title'):
                     continue
                 extra_attrs += f' {key}="{html.escape(str(value))}"'
             context_string += (
@@ -657,6 +670,7 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
                 + (f' name="{src_name}"' if src_name else '')
                 + (f' resource-type="{src_type}"' if src_type else '')
                 + (f' resource-id="{src_rid}"' if src_rid else '')
+                + url_attrs
                 + extra_attrs
                 + f'>{body}</source>\n'
             )
@@ -702,13 +716,43 @@ async def apply_source_context_to_messages(
         )
 
 
-async def tool_result_with_citations(name, params, result, tool, model, source_ids, user_message, event_emitter) -> str:
+async def tool_result_with_citations(
+    name,
+    params,
+    result,
+    tool,
+    model,
+    source_ids,
+    user_message,
+    event_emitter,
+    citation_token=None,
+) -> str:
     content = tool_result_content(result)
     capabilities = model.get('info', {}).get('meta', {}).get('capabilities') or {}
-    if not capabilities.get('citations', True) or name not in CITATION_TOOL_NAMES or not result:
+    if not capabilities.get('citations', True) or not result:
+        # Drain the token even when citations are switched off so the validated
+        # entries do not linger in the execution context for a later call.
+        if (tool or {}).get('type') == 'mcp':
+            take_mcp_citations(citation_token)
         return content
     try:
-        sources = get_citation_source_from_tool_result(name, params, result, (tool or {}).get('tool_id', ''))
+        # MCP servers declare citable sources on the result envelope. The entries
+        # were validated against the call's own connection when the result was
+        # produced; here they only become numbered, model-facing sources. A result
+        # without a token declared nothing and stays plain text (old behavior).
+        if (tool or {}).get('type') == 'mcp':
+            mcp_citations = take_mcp_citations(citation_token)
+            if not mcp_citations:
+                return content
+            sources = citations_to_sources(
+                mcp_citations,
+                server_id=tool.get('server_id', ''),
+                tool_name=name,
+            )
+        elif name not in CITATION_TOOL_NAMES:
+            return content
+        else:
+            sources = get_citation_source_from_tool_result(name, params, result, (tool or {}).get('tool_id', ''))
     except Exception as e:
         log.exception(f'Error extracting citation source: {e}')
         return content
@@ -776,8 +820,14 @@ async def process_tool_result(
     user=None,
 ):
     tool_result_embeds = []
+    citation_token = None
     if isinstance(tool_result, MCPAppResult):
         tool_result_embeds.append(tool_result.embed)
+        wrapped = tool_result.context
+        citation_token = wrapped.citation_token
+        tool_result = wrapped.context
+    elif isinstance(tool_result, MCPToolResult):
+        citation_token = tool_result.citation_token
         tool_result = tool_result.context
     EXTERNAL_TOOL_TYPES = ('external', 'action', 'terminal')
 
@@ -992,7 +1042,7 @@ async def process_tool_result(
                 note += f', full result saved to {path} on the machine'
         tool_result = f'{tool_result[:max_chars]}\n\n[{note}]'
 
-    return tool_result, tool_result_files, tool_result_embeds
+    return tool_result, tool_result_files, tool_result_embeds, citation_token
 
 
 def parse_machine_tool_result(tool_result: Any) -> dict:
@@ -1175,7 +1225,7 @@ async def chat_completion_tools_handler(
                 except Exception as e:
                     tool_result = {'error': str(e)}
 
-                tool_result, tool_result_files, tool_result_embeds = await process_tool_result(
+                tool_result, tool_result_files, tool_result_embeds, citation_token = await process_tool_result(
                     request,
                     tool_function_name,
                     tool_result,
@@ -1183,6 +1233,11 @@ async def chat_completion_tools_handler(
                     metadata,
                     user,
                 )
+                # The legacy prompt-template handler keeps its own generic source
+                # model, so MCP-declared citations are drained here rather than
+                # rendered; this still honors the one-shot token semantics.
+                if tool_type == 'mcp':
+                    take_mcp_citations(citation_token)
 
                 if event_emitter:
                     await machine_event_handler(
@@ -2785,6 +2840,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                                 'callable': tool_function,
                                 'type': 'mcp',
                                 'client': client,
+                                'server_id': server_id,
                             }
                     except Exception:
                         log.exception("Failed to connect to MCP server '%s'", server_id)
@@ -3378,7 +3434,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             history = [call for call in output if call.get('type') == 'function_call']
             history = history[: next(i for i, call in enumerate(history) if call.get('call_id') == item['call_id'])]
             params, result, tool, tool_type = await execute_tool_call(form_data, metadata, event_caller, item, history)
-            files, embeds = [], []
+            files, embeds, citation_token = [], [], None
             if result is None and tool is None:
                 result = (
                     'Error: Tool call arguments could not be parsed. The model generated malformed or incomplete JSON.'
@@ -3388,7 +3444,9 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                 machine_file_result = build_machine_file_tool_result(name, params, result, tool, metadata)
                 if machine_file_result:
                     result = machine_file_result
-                result, files, embeds = await process_tool_result(request, name, result, tool_type, metadata, user)
+                result, files, embeds, citation_token = await process_tool_result(
+                    request, name, result, tool_type, metadata, user
+                )
                 await machine_event_handler(name, params, result, event_emitter)
             content = await tool_result_with_citations(
                 item.get('name', ''),
@@ -3399,6 +3457,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                 citation_source_ids,
                 get_last_user_message(form_data['messages']),
                 event_emitter,
+                citation_token=citation_token if tool else None,
             )
             output_parts = [{'type': 'input_text', 'text': content}]
             item['status'] = 'failed' if _is_tool_result_error(content) else 'completed'
@@ -6082,7 +6141,7 @@ async def streaming_chat_response_handler(response, ctx):
                         if machine_file_result:
                             tool_result = machine_file_result
 
-                        tool_result, tool_result_files, tool_result_embeds = await process_tool_result(
+                        tool_result, tool_result_files, tool_result_embeds, citation_token = await process_tool_result(
                             request,
                             tool_function_name,
                             tool_result,
@@ -6110,6 +6169,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     citation_source_ids,
                                     user_message,
                                     event_emitter,
+                                    citation_token=citation_token,
                                 ),
                                 **({'files': tool_result_files} if tool_result_files else {}),
                                 **({'embeds': tool_result_embeds} if tool_result_embeds else {}),

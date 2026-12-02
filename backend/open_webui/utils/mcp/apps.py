@@ -1,11 +1,17 @@
 """MCP app result data and sandbox policy."""
 
+from __future__ import annotations
+
 import hmac
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from open_webui.env import WEBUI_SECRET_KEY
 from open_webui.utils.json_codec import JSONCodec
+
+if TYPE_CHECKING:
+    from open_webui.utils.mcp.citations import MCPToolResult
 
 APP_MIME_TYPE = 'text/html;profile=mcp-app'
 MAX_APP_BYTES = 5 * 1024 * 1024
@@ -15,7 +21,7 @@ _DOMAIN = re.compile(r'(?:https?|wss?)://(?:\*\.)?(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9
 @dataclass
 class MCPAppResult:
     embed: dict
-    context: list[dict]
+    context: MCPToolResult
 
 
 def app_binding(server_id: str, tool_name: str) -> str:
