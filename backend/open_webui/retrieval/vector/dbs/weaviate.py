@@ -2,6 +2,7 @@
 NOTE: This vector database integration is community-supported and maintained on a best-effort basis.
 """
 
+import logging
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Union
@@ -24,6 +25,8 @@ from open_webui.retrieval.vector.main import (
     VectorItem,
 )
 from open_webui.retrieval.vector.utils import iter_filter_conditions, process_metadata
+
+log = logging.getLogger(__name__)
 
 
 def _convert_uuids_to_strings(obj: Any) -> Any:
@@ -226,6 +229,113 @@ class WeaviateClient(VectorDBBase):
                 result_documents.append([])
                 result_metadatas.append([])
                 result_distances.append([])
+
+        return SearchResult(
+            **{
+                'ids': result_ids,
+                'documents': result_documents,
+                'metadatas': result_metadatas,
+                'distances': result_distances,
+            }
+        )
+
+    def hybrid_search(
+        self,
+        collection_name: str,
+        query: str,
+        vectors: list[list[float | int]],
+        filter: dict | None = None,
+        limit: int = 10,
+        hybrid_bm25_weight: float = 0.5,
+    ) -> SearchResult | None:
+        """
+        Native Weaviate hybrid (dense + BM25) search.
+
+        Tenant/metadata filters and the result limit are enforced server-side by
+        Weaviate itself, so no candidate ever leaves the server unscoped. If the
+        backend cannot serve a native hybrid query (e.g. BM25/inverted index not
+        enabled for the collection, or an older server), return None so the
+        caller falls back to the legacy in-process hybrid path — the reason is
+        logged and the filter is never silently dropped to widen access.
+        """
+        sane_collection_name = self._sanitize_collection_name(collection_name)
+        if not self.client.collections.exists(sane_collection_name):
+            log.warning('Weaviate hybrid search: collection %s does not exist', sane_collection_name)
+            return None
+
+        bm25_weight = min(max(hybrid_bm25_weight, 0.0), 1.0)
+        has_keyword = bm25_weight > 0 and bool(query and query.strip())
+
+        # Pure vector request: near_vector already enforces filter/limit server-side.
+        if not has_keyword:
+            return self.search(collection_name=collection_name, vectors=vectors, filter=filter, limit=limit)
+
+        # Weaviate alpha: 0 = keyword (BM25) only, 1 = vector only.
+        alpha = 1.0 - bm25_weight
+        query_vectors = list(vectors) if vectors else [None]
+        if alpha > 0 and any(vector is None for vector in query_vectors):
+            log.warning(
+                'Weaviate hybrid search: missing query vector for weighted hybrid (alpha=%s) on %s; '
+                'falling back to legacy hybrid search',
+                alpha,
+                sane_collection_name,
+            )
+            return None
+
+        collection = self.client.collections.get(sane_collection_name)
+        weaviate_filter = _metadata_filter(filter)
+
+        result_ids, result_documents, result_metadatas, result_distances = (
+            [],
+            [],
+            [],
+            [],
+        )
+
+        for vector_embedding in query_vectors:
+            try:
+                response = collection.query.hybrid(
+                    query=query,
+                    vector=vector_embedding if alpha > 0 else None,
+                    alpha=alpha,
+                    limit=limit,
+                    filters=weaviate_filter,
+                    return_metadata=weaviate.classes.query.MetadataQuery(score=True),
+                )
+            except Exception as e:
+                # Do NOT retry without the filter: that would silently widen the
+                # access scope. Return None so the caller uses the legacy hybrid
+                # path, which re-applies tenant/metadata scoping itself.
+                log.warning(
+                    'Weaviate native hybrid search unavailable for collection %s: %s; '
+                    'falling back to legacy hybrid search',
+                    sane_collection_name,
+                    e,
+                )
+                return None
+
+            ids = []
+            documents = []
+            metadatas = []
+            scores = []
+
+            for obj in response.objects:
+                properties = dict(obj.properties) if obj.properties else {}
+                ids.append(str(obj.uuid))
+                documents.append(properties.pop('text', ''))
+                metadatas.append(_convert_uuids_to_strings(properties))
+                scores.append(obj.metadata.score if obj.metadata and obj.metadata.score is not None else 0.0)
+
+            # Weaviate fusion scores are unbounded and higher-is-better. Normalize
+            # against the top hit so distances stay in the 0 -> 1 similarity
+            # convention used by every other backend, preserving the server ranking.
+            top_score = max(scores) if scores else 0.0
+            distances = [score / top_score if top_score > 0 else 0.0 for score in scores]
+
+            result_ids.append(ids)
+            result_documents.append(documents)
+            result_metadatas.append(metadatas)
+            result_distances.append(distances)
 
         return SearchResult(
             **{
