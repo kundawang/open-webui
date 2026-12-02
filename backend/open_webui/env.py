@@ -1158,6 +1158,11 @@ SENTENCE_TRANSFORMERS_CROSS_ENCODER_SIGMOID_ACTIVATION_FUNCTION = (
     os.getenv('SENTENCE_TRANSFORMERS_CROSS_ENCODER_SIGMOID_ACTIVATION_FUNCTION', 'True').lower() == 'true'
 )
 
+# Maximum number of document tokens fed to the in-process Jina reranker
+# (jina-reranker-v3 / v3.5 use an 8k context window). Over-long documents are
+# truncated head-first; query tokens and special tokens stay outside this budget.
+RAG_JINA_RERANKER_MAX_DOC_TOKENS = int(os.getenv('RAG_JINA_RERANKER_MAX_DOC_TOKENS', '8000'))
+
 # Knowledge tools
 
 

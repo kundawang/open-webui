@@ -1589,11 +1589,16 @@
 											RAGConfig.RAG_RERANKING_MODEL = '';
 										} else if (e.target.value === '') {
 											RAGConfig.RAG_RERANKING_MODEL = 'BAAI/bge-reranker-v2-m3';
+										} else if (e.target.value === 'jina') {
+											RAGConfig.RAG_RERANKING_MODEL = 'jinaai/jina-reranker-v3';
 										}
 									}}
 								>
 									<option value="" disabled={$config?.features?.slim === true}
 										>{$i18n.t('Default (SentenceTransformers)')}</option
+									>
+									<option value="jina" disabled={$config?.features?.slim === true}
+										>{$i18n.t('Jina Reranker (in-process v3 / v3.5)')}</option
 									>
 									<option value="external">{$i18n.t('External')}</option>
 								</SettingsSelect>

@@ -52,6 +52,7 @@ from open_webui.env import (
     DOCKER,
     RAG_EMBEDDING_BUFFER_SIZE,
     RAG_EMBEDDING_TIMEOUT,
+    RAG_JINA_RERANKER_MAX_DOC_TOKENS,
     SENTENCE_TRANSFORMERS_BACKEND,
     SENTENCE_TRANSFORMERS_CROSS_ENCODER_BACKEND,
     SENTENCE_TRANSFORMERS_CROSS_ENCODER_MODEL_KWARGS,
@@ -185,6 +186,20 @@ def get_rf(
         )
     if USE_SLIM:
         return None
+    if reranking_model and engine == 'jina':
+        # In-process Jina reranker (jinaai/jina-reranker-v3 / v3.5).
+        try:
+            from open_webui.retrieval.models.jina import JinaReranker
+
+            return JinaReranker(
+                get_model_path(reranking_model, auto_update),
+                device=DEVICE_TYPE,
+                max_doc_tokens=RAG_JINA_RERANKER_MAX_DOC_TOKENS,
+                trust_remote_code=RAG_RERANKING_MODEL_TRUST_REMOTE_CODE,
+            )
+        except Exception as e:
+            log.error(f'JinaReranker: {e}')
+            raise Exception(ERROR_MESSAGES.DEFAULT(e, 'Error loading Jina reranking model'))
     if reranking_model:
         if any(model in reranking_model for model in ['jinaai/jina-colbert-v2']):
             try:
@@ -1034,8 +1049,9 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
                 raise HTTPException(400, f'{label} must be a positive integer.')
             updates[RETRIEVAL_CONFIG_KEYS[field]] = value
 
-    # Unload the previous internal reranker before applying its new settings.
-    if config['rag.reranking_engine'] == '':
+    # Unload the previous in-process reranker before applying its new settings.
+    # The external engine holds no local model weights and needs no cleanup.
+    if config['rag.reranking_engine'] in ('', 'jina'):
         request.app.state.rf = None
         request.app.state.RERANKING_FUNCTION = None
         import gc
