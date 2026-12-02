@@ -25,7 +25,7 @@ from open_webui.retrieval.vector.main import (
     VectorDBBase,
     VectorItem,
 )
-from open_webui.retrieval.vector.utils import merge_hybrid_search_results, process_metadata
+from open_webui.retrieval.vector.utils import iter_filter_conditions, merge_hybrid_search_results, process_metadata
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import sanitize_text_for_db
 from pgvector.sqlalchemy import HALFVEC, Vector
@@ -83,6 +83,28 @@ class DocumentChunk(Base):
     else:
         text = Column(Text, nullable=True)
         vmetadata = Column(MutableDict.as_mutable(JSONB), nullable=True)
+
+
+def _metadata_filter_clauses(filter: Optional[Dict[str, Any]], decrypt: bool = False) -> List[Any]:
+    """Translate a metadata filter into SQL clauses over ``document_chunk.vmetadata``.
+
+    Equality and ``$in`` are evaluated by PostgreSQL against the JSONB value's text
+    representation, exactly as ``search`` and ``query`` do, so a filter constrains both
+    the vector and the full-text branch identically. Any other operator raises so the
+    caller can fall back instead of silently widening the search.
+    """
+    clauses = []
+    for key, op, value in iter_filter_conditions(filter):
+        if decrypt:
+            metadata = pgcrypto_decrypt(DocumentChunk.vmetadata, PGVECTOR_PGCRYPTO_KEY, JSONB)
+        else:
+            metadata = DocumentChunk.vmetadata
+        text_value = metadata[key].astext
+        if op == '$in':
+            clauses.append(text_value.in_([str(item) for item in value]))
+        else:
+            clauses.append(text_value == str(value))
+    return clauses
 
 
 class PgvectorClient(VectorDBBase):
@@ -489,33 +511,7 @@ class PgvectorClient(VectorDBBase):
 
             # Apply metadata filter if provided
             if filter:
-                for key, value in filter.items():
-                    if isinstance(value, dict) and '$in' in value:
-                        # Handle $in operator: {"field": {"$in": [values]}}
-                        in_values = value['$in']
-                        if PGVECTOR_PGCRYPTO:
-                            where_clauses.append(
-                                pgcrypto_decrypt(
-                                    DocumentChunk.vmetadata,
-                                    PGVECTOR_PGCRYPTO_KEY,
-                                    JSONB,
-                                )[key].astext.in_([str(v) for v in in_values])
-                            )
-                        else:
-                            where_clauses.append(DocumentChunk.vmetadata[key].astext.in_([str(v) for v in in_values]))
-                    else:
-                        # Handle simple equality: {"field": "value"}
-                        if PGVECTOR_PGCRYPTO:
-                            where_clauses.append(
-                                pgcrypto_decrypt(
-                                    DocumentChunk.vmetadata,
-                                    PGVECTOR_PGCRYPTO_KEY,
-                                    JSONB,
-                                )[key].astext
-                                == str(value)
-                            )
-                        else:
-                            where_clauses.append(DocumentChunk.vmetadata[key].astext == str(value))
+                where_clauses.extend(_metadata_filter_clauses(filter, decrypt=PGVECTOR_PGCRYPTO))
 
             subq = (
                 select(*result_fields)
@@ -585,7 +581,17 @@ class PgvectorClient(VectorDBBase):
         limit: int = 10,
         hybrid_bm25_weight: float = 0.5,
     ) -> Optional[SearchResult]:
-        if PGVECTOR_PGCRYPTO or filter:
+        # Encryption hides the metadata from SQL, so an encrypted install keeps the legacy
+        # in-Python hybrid search rather than widening a filter it cannot enforce here.
+        if PGVECTOR_PGCRYPTO:
+            return None
+
+        # An unsupported operator must fall back to the legacy path instead of running
+        # with the constraint silently dropped, which would return rows the caller excluded.
+        try:
+            filter_clauses = _metadata_filter_clauses(filter) if filter else []
+        except (TypeError, ValueError) as e:
+            log.debug('Native hybrid search cannot apply metadata filter %s, using the legacy path: %s', filter, e)
             return None
 
         try:
@@ -597,36 +603,36 @@ class PgvectorClient(VectorDBBase):
 
             vector_result = None
             if vector_weight > 0 and vectors:
-                vector_result = self.search(collection_name=collection_name, vectors=vectors, limit=limit)
+                vector_result = self.search(
+                    collection_name=collection_name,
+                    vectors=vectors,
+                    filter=filter,
+                    limit=limit,
+                )
 
             fts_results = []
             if bm25_weight > 0 and query and query.strip():
-                fts_rows = self.session.execute(
-                    text("""
-                        WITH fts_query AS (
-                            SELECT plainto_tsquery('simple', :query) AS query
-                        )
-                        SELECT
-                            document_chunk.id AS id,
-                            document_chunk.text AS text,
-                            document_chunk.vmetadata AS vmetadata,
-                            ts_rank_cd(
-                                to_tsvector('simple', coalesce(document_chunk.text, '')),
-                                fts_query.query
-                            ) AS rank
-                        FROM document_chunk, fts_query
-                        WHERE document_chunk.collection_name = :collection_name
-                          AND to_tsvector('simple', coalesce(document_chunk.text, '')) @@ fts_query.query
-                        ORDER BY rank DESC
-                        LIMIT :limit
-                    """),
-                    {
-                        'collection_name': collection_name,
-                        'query': query,
-                        'limit': limit,
-                    },
+                tsquery = func.plainto_tsquery('simple', query)
+                rank = func.ts_rank_cd(
+                    func.to_tsvector('simple', func.coalesce(DocumentChunk.text, '')),
+                    tsquery,
+                ).label('rank')
+                stmt = (
+                    select(
+                        DocumentChunk.id.label('id'),
+                        DocumentChunk.text.label('text'),
+                        DocumentChunk.vmetadata.label('vmetadata'),
+                        rank,
+                    )
+                    .where(
+                        DocumentChunk.collection_name == collection_name,
+                        func.to_tsvector('simple', func.coalesce(DocumentChunk.text, '')).op('@@')(tsquery),
+                        *filter_clauses,
+                    )
+                    .order_by(rank.desc())
+                    .limit(limit)
                 )
-                fts_results = [dict(row) for row in fts_rows.mappings().all()]
+                fts_results = [dict(row) for row in self.session.execute(stmt).mappings().all()]
                 self.session.rollback()
 
             return merge_hybrid_search_results(
