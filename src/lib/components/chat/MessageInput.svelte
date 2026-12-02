@@ -1739,10 +1739,14 @@
 							'compare',
 							'settings',
 							'temporary',
+							'goal',
 							'skills:create'
 						].includes(props?.id)
 					) {
 						editor.chain().focus().deleteRange(range).run();
+						if (props?.id === 'goal') {
+							editor.chain().focus().insertContent('/goal ').run();
+						}
 						return;
 					}
 

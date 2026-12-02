@@ -62,6 +62,9 @@
 		...(canTemporary && 'temporary'.startsWith(query.toLowerCase())
 			? [{ type: 'command', data: { id: 'temporary' } }]
 			: []),
+		...('goal'.startsWith(query.toLowerCase())
+			? [{ type: 'command', data: { id: 'goal' } }]
+			: []),
 		...(canCompact && 'compact'.startsWith(query.toLowerCase())
 			? [{ type: 'command', data: { id: 'compact' } }]
 			: []),
@@ -224,6 +227,52 @@
 						<span class="app-muted max-w-24 shrink-0 truncate text-[0.625rem]">
 							{temporaryEnabled ? $i18n.t('On') : $i18n.t('Off')}
 						</span>
+					</span>
+				</button>
+			</Tooltip>
+		{:else if item.data.id === 'goal'}
+			<Tooltip
+				content={$i18n.t(
+					'Run a bounded goal: keep working autonomously until the objective is done or a budget is reached.'
+				)}
+				placement="top"
+			>
+				<button
+					type="button"
+					aria-label={$i18n.t(
+						'Goal: run autonomously until the objective is done or a budget is reached.'
+					)}
+					class="slash-command-row flex items-center gap-2 w-full h-6 px-2 rounded-xl text-[0.8125rem] text-left transition-colors duration-75 hover:bg-base-50/40 dark:hover:bg-base-800/40
+						{commandIdx === selectedIdx ? 'app-interactive-active selected-command-option-button' : ''}"
+					on:mousedown={(e) => e.preventDefault()}
+					on:click={() => {
+						onSelect(item);
+					}}
+					on:mouseenter={() => {
+						selectedIdx = commandIdx;
+					}}
+					on:focus={() => {}}
+					data-selected={commandIdx === selectedIdx}
+				>
+					<span class="app-icon-muted flex items-center justify-center w-4 shrink-0">
+						<svg
+							class="size-3.5"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.8"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<circle cx="12" cy="12" r="9" />
+							<circle cx="12" cy="12" r="4" />
+							<circle cx="12" cy="12" r="0.8" fill="currentColor" />
+						</svg>
+					</span>
+					<span class="flex-1 min-w-0 flex items-center gap-2 overflow-hidden">
+						<span class="min-w-0 flex-1 truncate">{$i18n.t('Goal')}</span>
+						<span class="app-muted max-w-24 shrink-0 truncate text-[0.625rem]">/goal</span>
 					</span>
 				</button>
 			</Tooltip>

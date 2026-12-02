@@ -114,6 +114,25 @@
 		getPendingAskUserFromMessage,
 		setOutputText
 	} from './Messages/structuredOutput';
+	import {
+		GOAL_STORAGE_KEY,
+		beginTurn,
+		buildGoalSystemSuffix,
+		completeTurn,
+		countMessageToolCalls,
+		createGoalState,
+		detectCompletionSignal,
+		isGoalActive,
+		isGoalState,
+		isGoalTimedOut,
+		normalizeGoalState,
+		observeToolCalls,
+		parseGoalCommand,
+		parseGoalControlCommand,
+		stopGoal,
+		timeoutGoal,
+		type GoalState
+	} from '$lib/utils/goalMode';
 
 	import {
 		addTagById,
@@ -163,6 +182,7 @@
 	import { initiateOAuthRedirect } from '$lib/apis/configs';
 
 	import Banner from '../common/Banner.svelte';
+	import GoalBanner from './GoalBanner.svelte';
 	import MessageInput from '$lib/components/chat/MessageInput.svelte';
 	import Messages from '$lib/components/chat/Messages.svelte';
 	import Navbar from '$lib/components/chat/Navbar.svelte';
@@ -658,6 +678,29 @@
 		messages: {},
 		currentId: null
 	};
+	// Bounded goal mode for this chat. Null when no goal has been started here.
+	let goal: GoalState | null = null;
+	// Chat id the goal belongs to; turns are only scheduled while it is open.
+	let goalChatId: string | null = null;
+	// Turn whose completion event is currently being processed, so overlapping
+	// events (queued replies, reconnect replays) cannot advance the goal twice.
+	let goalTurnInFlight: string | null = null;
+	// True while the goal loop itself is inside submitPrompt, so its own
+	// messages are not mistaken for user interruptions.
+	let goalSubmittingTurn = false;
+	// Guards the goal-state write to the chat record.
+	let goalSaveInFlight = false;
+	let goalSaveQueued = false;
+	// Context id of the plain message the user sent while a goal was running.
+	// It must be answered as its own turn, never swallowed by goal scheduling.
+	let goalInterruptMessageId: string | null = null;
+	// Terminal goals keep their persisted record for inspection; the banner is
+	// dismissed locally until the chat is reopened.
+	let goalBannerDismissed = false;
+	let goalBanner: GoalState | null = null;
+	$: goalBanner = goal && !goalBannerDismissed ? goal : null;
+	// Wall-clock safety timer so a goal cannot hang forever on a lost event.
+	let goalDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
 	// Context inherited at creation is hidden up to this message.
 	let branchPointMessageId: string | null = null;
 	$: contextOnly = !!branchPointMessageId && history.currentId === branchPointMessageId;
@@ -1004,6 +1047,359 @@
 		const newTaskIds = res?.task_ids ?? (res?.task_id ? [res.task_id] : []);
 		if (newTaskIds.length > 0) {
 			taskIds = [...(taskIds ?? []), ...newTaskIds];
+		}
+	};
+
+	/* ------------------------------------------------------------------ */
+	/* Bounded goal mode                                                    */
+	/* ------------------------------------------------------------------ */
+
+	const getGoalSystemSuffix = (): string => (goal ? buildGoalSystemSuffix(goal) : '');
+
+	const goalToolCallTotalFrom = (historyValue: any): number =>
+		Object.values(historyValue?.messages ?? {}).reduce(
+			(total: number, message: any) =>
+				message?.role === 'assistant' ? total + countMessageToolCalls(message) : total,
+			0
+		);
+
+	const persistGoal = async () => {
+		if (!goal) return;
+		// Temporary chats have no server record yet; their state rides in the
+		// local history copy and is included when the chat is saved.
+		if (!$chatId || $temporaryChat || isTemporaryChatId($chatId)) return;
+		if (goalSaveInFlight) {
+			goalSaveQueued = true;
+			return;
+		}
+		goalSaveInFlight = true;
+		const snapshot = goal;
+		try {
+			const updated = await updateChatById(localStorage.token, $chatId, {
+				[GOAL_STORAGE_KEY]: snapshot
+			});
+			if (updated && chat) chat = { ...chat, chat: { ...chat.chat, [GOAL_STORAGE_KEY]: snapshot } };
+		} catch (error) {
+			console.error('[goal] failed to persist goal state', error);
+		} finally {
+			goalSaveInFlight = false;
+			if (goalSaveQueued) {
+				goalSaveQueued = false;
+				void persistGoal();
+			}
+		}
+	};
+
+	const clearGoalDeadlineTimer = () => {
+		if (goalDeadlineTimer !== null) {
+			clearTimeout(goalDeadlineTimer);
+			goalDeadlineTimer = null;
+		}
+	};
+
+	const armGoalDeadlineTimer = (active: GoalState) => {
+		clearGoalDeadlineTimer();
+		if (active.deadline === null) return;
+		const delay = active.deadline - Date.now();
+		if (delay <= 0) {
+			void handleGoalDeadline();
+			return;
+		}
+		// Clamp so a far deadline still works in environments with a timer cap.
+		goalDeadlineTimer = setTimeout(() => void handleGoalDeadline(), Math.min(delay, 2_147_000_000));
+	};
+
+	const handleGoalDeadline = async () => {
+		clearGoalDeadlineTimer();
+		if (!isGoalActive(goal)) return;
+		setGoal(timeoutGoal(goal));
+		goalTurnInFlight = null;
+		// Stop any turn still running against the now-expired budget.
+		await stopResponse(false);
+		toast.warning($i18n.t('Goal time budget reached.'));
+	};
+
+	const setGoal = (next: GoalState | null) => {
+		goal = next;
+		if (next && goalChatId === null && $chatId) goalChatId = $chatId;
+		if (!next || !isGoalActive(next)) clearGoalDeadlineTimer();
+		else armGoalDeadlineTimer(next);
+		void persistGoal();
+	};
+
+	const goalToolCallTotal = (): number => goalToolCallTotalFrom(history);
+
+	/**
+	 * Schedules the next autonomous turn for an active goal. Each turn is a
+	 * normal user/assistant message pair whose user message is the goal
+	 * continuation directive, so every tool call is anchored to a real message
+	 * and reloads reconstruct the whole loop from persisted history.
+	 */
+	const runGoalTurn = async () => {
+		if (!isGoalActive(goal)) return;
+		// A goal belongs to the chat where it started; a null chat id means the
+		// backing chat has not been created yet, which is valid for turn one.
+		if (goalChatId !== null && goalChatId !== $chatId) return;
+		// A plain user message always takes precedence over goal scheduling,
+		// whether it is paused explicitly or waiting in the send queue.
+		if (goalInterruptMessageId || ($chatRequestQueues[$chatId] ?? []).length > 0 || backendQueue.length > 0)
+			return;
+		const turnId = uuidv4();
+		const started = beginTurn(goal, turnId);
+		if (!started) return;
+		setGoal(started);
+		const directive =
+			started.steps === 1
+				? started.objective
+				: `Continue working toward the goal: ${started.objective}\n` +
+					`Step ${started.steps}${started.maxSteps ? ` of ${started.maxSteps}` : ''}. ` +
+					'Emit the completion marker when the objective is achieved.';
+		try {
+			goalSubmittingTurn = true;
+			const result = await submitPrompt(directive, []);
+			if (result?.status === 'submitted' && result.assistantMessageId) {
+				// Track the actual response message; completion events are matched to it.
+				goalTurnInFlight = result.assistantMessageId;
+				setGoal({ ...goal, activeTurnId: result.assistantMessageId });
+			} else {
+				setGoal(
+					completeTurn(goal, {
+						kind: 'error',
+						turnId,
+						reason: 'Goal turn could not be submitted'
+					}).goal
+				);
+			}
+		} catch (error) {
+			setGoal(
+				completeTurn(goal, {
+					kind: 'error',
+					turnId,
+					reason: getErrorMessage(error, 'Goal turn failed')
+				}).goal
+			);
+		} finally {
+			goalSubmittingTurn = false;
+		}
+	};
+
+	/**
+	 * A plain user message must be answered on its own and never swallowed by
+	 * the goal loop. While it is in flight the goal pauses; after the answer
+	 * completes, the user can resume with /goal:resume or start a new goal.
+	 */
+	const interruptGoalForUserMessage = () => {
+		if (!isGoalActive(goal) || goalSubmittingTurn) return;
+		goalInterruptMessageId = uuidv4();
+		// Pause scheduling without discarding budgets or progress.
+		goal = { ...goal };
+	};
+
+	/** Called from chat completion handling when an assistant turn finishes. */
+	const handleGoalTurnFinished = async (message: any) => {
+		if (!goal || goalTurnInFlight !== message.id) return;
+		if (goal.completedTurnIds.includes(message.id)) {
+			// Replayed event after a reconnect: nothing new may be scheduled.
+			goalTurnInFlight = null;
+			return;
+		}
+		goalTurnInFlight = null;
+
+		const withCounts = observeToolCalls(goal, goalToolCallTotal());
+		if (withCounts !== goal) setGoal(withCounts);
+
+		if (message.error || message.bridgeCancelled) {
+			setGoal(
+				completeTurn(withCounts, {
+					kind: 'error',
+					turnId: message.id,
+					reason: message.bridgeCancelled
+						? $i18n.t('Goal turn cancelled')
+						: getErrorMessage(message.error, 'Response failed')
+				}).goal
+			);
+			return;
+		}
+
+		const text = getOutputText(message.output) || message.content || '';
+		const signal = detectCompletionSignal(text);
+		const result = completeTurn(withCounts, {
+			kind: signal.complete ? 'complete' : 'continue',
+			turnId: message.id,
+			toolCalls: withCounts.toolCalls,
+			...(signal.signal ? { signal: signal.signal } : {})
+		});
+		setGoal(result.goal);
+		if (result.shouldContinue) {
+			await tick();
+			await runGoalTurn();
+		}
+	};
+
+	const startGoal = async (rawCommand: string) => {
+		const parsed = parseGoalCommand(rawCommand);
+		if (!parsed) {
+			toast.error($i18n.t('Usage: /goal [steps=N] [tools=N] objective'));
+			return;
+		}
+		if (isGoalActive(goal)) {
+			toast.warning($i18n.t('A goal is already running in this chat.'));
+			return;
+		}
+		const lastMessage = history.currentId ? history.messages[history.currentId] : null;
+		if (lastMessage?.role === 'assistant' && lastMessage.done === false) {
+			toast.warning($i18n.t('Wait for the current response to finish before starting a goal.'));
+			return;
+		}
+		// A fresh goal replaces any finished goal and clears a user-message pause.
+		goalTurnInFlight = null;
+		goalInterruptMessageId = null;
+		goalChatId = $chatId;
+		setGoal(createGoalState(parsed.objective, parsed.budget));
+		goalBannerDismissed = false;
+		toast.success(
+			$i18n.t('Goal started: {{objective}}', {
+				objective: parsed.objective.slice(0, 80)
+			})
+		);
+		await tick();
+		await runGoalTurn();
+	};
+
+	const handleGoalStop = async () => {
+		if (!isGoalActive(goal)) return;
+		setGoal(stopGoal(goal));
+		goalTurnInFlight = null;
+		goalInterruptMessageId = null;
+		await stopResponse(false);
+		toast.message($i18n.t('Goal stopped.'));
+	};
+
+	const resumeGoal = async () => {
+		if (!goal) {
+			toast.message($i18n.t('No goal in this chat.'));
+			return;
+		}
+		if (!isGoalActive(goal)) {
+			toast.message($i18n.t('Goal already finished: {{status}}', { status: goal.status }));
+			return;
+		}
+		if (!goalInterruptMessageId) {
+			toast.message($i18n.t('Goal is already running.'));
+			return;
+		}
+		goalInterruptMessageId = null;
+		toast.message($i18n.t('Goal resumed.'));
+		await runGoalTurn();
+	};
+
+	const describeGoalStatus = (): string => {
+		if (!goal) return $i18n.t('No goal in this chat.');
+		const stepText = goal.maxSteps ? `${goal.steps}/${goal.maxSteps}` : String(goal.steps);
+		const toolText = goal.maxToolCalls ? `${goal.toolCalls}/${goal.maxToolCalls}` : String(goal.toolCalls);
+		const lines = [
+			`${$i18n.t('Objective')}: ${goal.objective}`,
+			`${$i18n.t('Status')}: ${goal.status}${goalInterruptMessageId ? ' (paused: user message)' : ''}`,
+			`${$i18n.t('Steps')}: ${stepText}`,
+			`${$i18n.t('Tool calls')}: ${toolText}`
+		];
+		if (goal.deadline !== null) {
+			const remainingMs = Math.max(0, goal.deadline - Date.now());
+			lines.push(`${$i18n.t('Time left')}: ${Math.ceil(remainingMs / 60000)} min`);
+		}
+		if (goal.reason) lines.push(`${$i18n.t('Reason')}: ${goal.reason}`);
+		return lines.join('\n');
+	};
+
+	/**
+	 * Rebuilds goal state after a page reload or chat switch. The persisted
+	 * state is reconciled against the actual history: a turn whose completion
+	 * event was missed while the page was away is finalized here, and the
+	 * idempotency ledger guarantees no turn — and therefore no tool call — is
+	 * submitted twice.
+	 */
+	const restoreGoalFromChat = (chatContent: any, chatIdValue: string) => {
+		goalBannerDismissed = false;
+		const stored = chatContent?.[GOAL_STORAGE_KEY];
+		if (!isGoalState(stored)) {
+			clearGoalDeadlineTimer();
+			goal = null;
+			goalChatId = null;
+			goalTurnInFlight = null;
+			goalInterruptMessageId = null;
+			goalBannerDismissed = false;
+			return;
+		}
+
+		let restored: GoalState = normalizeGoalState(structuredClone(stored));
+		goalChatId = chatIdValue;
+		goalInterruptMessageId = null;
+		goalTurnInFlight = null;
+
+		if (!isGoalActive(restored)) {
+			goal = restored;
+			clearGoalDeadlineTimer();
+			return;
+		}
+
+		// A deadline that elapsed while the page was away ends the goal now.
+		if (isGoalTimedOut(restored)) {
+			restored = timeoutGoal(restored);
+			goal = restored;
+			setGoal(restored);
+			return;
+		}
+
+		// Reconcile the tool-call counter from the transcript as the source of truth.
+		restored = observeToolCalls(restored, goalToolCallTotalFrom(chatContent.history));
+
+		const activeId = restored.activeTurnId;
+		const activeMessage = activeId ? chatContent.history?.messages?.[activeId] : null;
+		let shouldScheduleNext = false;
+		if (activeId && activeMessage?.done) {
+			// The in-flight turn finished while this page was away. Finalize it
+			// exactly as a live completion event would have.
+			goal = restored;
+			const text = getOutputText(activeMessage.output) || activeMessage.content || '';
+			const signal = detectCompletionSignal(text);
+			const result = completeTurn(restored, {
+				kind: activeMessage.error
+					? 'error'
+					: signal.complete
+						? 'complete'
+						: 'continue',
+				turnId: activeId,
+				toolCalls: restored.toolCalls,
+				...(activeMessage.error
+					? { reason: getErrorMessage(activeMessage.error, 'Response failed') }
+					: {}),
+				...(signal.signal ? { signal: signal.signal } : {})
+			});
+			restored = result.goal;
+			shouldScheduleNext = result.shouldContinue;
+		} else if (activeId && !activeMessage) {
+			// The response placeholder never reached the server (request lost
+			// before submit). The step was counted but nothing ran; roll it back.
+			restored = {
+				...restored,
+				steps: Math.max(0, restored.steps - 1),
+				activeTurnId: null
+			};
+			shouldScheduleNext = true;
+		}
+
+		goal = restored;
+		goalTurnInFlight = null;
+		// Arm the wall-clock timer and persist any reconciliation.
+		if (isGoalActive(restored)) armGoalDeadlineTimer(restored);
+		void persistGoal();
+
+		if (isGoalActive(restored) && shouldScheduleNext) {
+			void runGoalTurn();
+		} else if (isGoalActive(restored) && activeMessage && !activeMessage.done) {
+			// The backend is still streaming the turn; its completion event will
+			// arrive over the socket and drive handleGoalTurnFinished.
+			goalTurnInFlight = activeId;
 		}
 	};
 
@@ -2024,6 +2420,8 @@
 						}
 						message.done = true;
 						await processNextInQueue($chatId);
+						// A server-side cancel ends an in-flight goal turn as well.
+						await handleGoalTurnFinished(message);
 					} else {
 						message.done = true;
 					}
@@ -2717,6 +3115,7 @@
 		($voiceCall && callMode === 'current') || !!(bridge?.connected || bridge?.connecting);
 	$: updateCallWakeLock(callInProgress);
 	onDestroy(() => releaseCallWakeLock());
+	onDestroy(() => clearGoalDeadlineTimer());
 
 	const bridgeCancellations = new Map<string, () => void>();
 	const visibleMessageText = (message: any) =>
@@ -3154,6 +3553,13 @@
 		if ($chatId) machineContext = null;
 		cancelBrowserInteractions();
 		bridge?.end();
+		// A new chat starts without the previous chat's goal.
+		clearGoalDeadlineTimer();
+		goal = null;
+		goalChatId = null;
+		goalTurnInFlight = null;
+		goalInterruptMessageId = null;
+		goalBannerDismissed = false;
 		console.log('initNewChat');
 		resetWebSearchConfirmation();
 
@@ -3577,6 +3983,8 @@
 				sanitizeHistory(history);
 				cachedHistory = cached ? { ...history, messages: { ...history.messages } } : null;
 
+				restoreGoalFromChat(chatContent, id);
+
 				chatTitle.set(chatContent.title);
 				branchPointMessageId =
 					chatContent.originalChatId === parentChatId
@@ -3839,6 +4247,21 @@
 		})),
 		...($chatRequestQueues[$chatId] ?? [])
 	];
+
+	// Resume a paused goal once the user's queued message has been answered and
+	// no reply is streaming. Explicit interrupts (/goal:resume) are untouched.
+	$: if (
+		goal &&
+		isGoalActive(goal) &&
+		goalInterruptMessageId &&
+		!loading &&
+		messageQueue.length === 0 &&
+		!streaming &&
+		!goalTurnInFlight
+	) {
+		goalInterruptMessageId = null;
+		void runGoalTurn();
+	}
 
 	const removeFromBackendQueue = async (id: string) => {
 		const message = history.messages[id];
@@ -4273,6 +4696,7 @@
 			if (message.error) {
 				bridge?.update();
 				await processNextInQueue(chatId);
+				await handleGoalTurnFinished(message);
 				return;
 			}
 			const visibleContent =
@@ -4317,6 +4741,9 @@
 
 			// Process next queued request if any
 			await processNextInQueue(chatId);
+
+			// Bounded goal mode: decide whether another autonomous turn is due.
+			await handleGoalTurnFinished(message);
 		}
 
 		bridge?.update();
@@ -4374,7 +4801,9 @@
 			files: _files.length > 0 ? _files : undefined,
 			timestamp: Math.floor(Date.now() / 1000), // Unix epoch
 			models: selectedModels,
-			...(queued ? { meta: { status: 'pending' } } : {})
+			...(queued || goalSubmittingTurn
+				? { meta: { ...(queued ? { status: 'pending' } : {}), ...(goalSubmittingTurn ? { goal_directive: true } : {}) } }
+				: {})
 		};
 
 		// A transcribed Bridge message already exists in the same history.
@@ -4821,6 +5250,19 @@
 			messageInput?.openComments();
 			return { status: 'rejected' };
 		}
+		if (parseGoalCommand(userPrompt)) {
+			clearCommandInput();
+			await startGoal(String(userPrompt).trim());
+			return { status: 'rejected' };
+		}
+		const goalControl = parseGoalControlCommand(userPrompt);
+		if (goalControl) {
+			clearCommandInput();
+			if (goalControl === 'stop') await handleGoalStop();
+			else if (goalControl === 'resume') await resumeGoal();
+			else toast.message(describeGoalStatus());
+			return { status: 'rejected' };
+		}
 		const chatTabCommand = String(userPrompt)
 			.trim()
 			.match(/^\/(?:side|btw)(?:\s+([\s\S]*))?$/i);
@@ -4977,6 +5419,9 @@
 		const _files = structuredClone(files);
 		files = [];
 		messageInput?.setText('');
+
+		// A hand-typed message must never be swallowed by an active goal loop.
+		interruptGoalForUserMessage();
 
 		return (
 			(await submitPrompt(userPrompt, _files, bridgeRequest)) ?? {
@@ -5285,11 +5730,13 @@
 			true;
 		// Always include system prompt — backend extracts it and prepends to DB messages.
 		// Only temp chats need conversation messages (persisted chats load from DB).
-		let messages: any[] = [
-			params?.system || $settings.system
-				? { role: 'system', content: `${params?.system || $settings?.system || ''}` }
-				: undefined
-		].filter(Boolean);
+		const isGoalTurn = !!goal && goalTurnInFlight === responseMessageId;
+		const goalSuffix = isGoalTurn ? getGoalSystemSuffix() : '';
+		const baseSystem = params?.system || $settings.system ? `${params?.system || $settings?.system || ''}` : '';
+		const systemContent = goalSuffix ? `${baseSystem}${baseSystem ? '\n\n' : ''}${goalSuffix}` : baseSystem;
+		let messages: any[] = [systemContent ? { role: 'system', content: systemContent } : undefined].filter(
+			Boolean
+		);
 
 		if ($temporaryChat) {
 			messages = [
@@ -5580,6 +6027,16 @@
 		const responseMessage = messageId ? history.messages[messageId] : null;
 		if (responseMessage && (responseMessage.user_id ?? chat?.user_id ?? $user?.id) !== $user?.id)
 			return;
+		// Pressing stop while a goal turn is running ends the whole goal; a
+		// stopped goal must not schedule another turn when the socket settles.
+		if (
+			isGoalActive(goal) &&
+			goalTurnInFlight &&
+			(!responseMessage || responseMessage.id === goalTurnInFlight)
+		) {
+			setGoal(stopGoal(goal));
+			goalTurnInFlight = null;
+		}
 		eventTarget.dispatchEvent(new CustomEvent('voice:cancel_animation'));
 		cancelBrowserInteractions();
 		if (bridge?.connected && responseMessage) responseMessage.bridgeStopping = true;
@@ -6472,6 +6929,7 @@
 											params: params,
 											history: history,
 											messages: messages,
+											...(goal ? { [GOAL_STORAGE_KEY]: goal } : {}),
 											timestamp: Date.now()
 										},
 										null,
@@ -6574,6 +7032,15 @@
 									id={embedded ? messageInputDropzoneId : undefined}
 									class=" pb-2 {dragged ? 'z-0' : 'z-10'}"
 								>
+									<GoalBanner
+										goal={goalBanner}
+										interrupted={!!goalInterruptMessageId}
+										onStop={handleGoalStop}
+										onResume={resumeGoal}
+										onDismiss={() => {
+											goalBannerDismissed = true;
+										}}
+									/>
 									<MessageInput
 										{selectedMachineId}
 										machineSelectionEnabled={!machineFixed}
