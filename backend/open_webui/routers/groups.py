@@ -219,6 +219,60 @@ async def update_group_by_id(
         )
 
 
+# Toggle per-group OAuth/IdP sync exclusion
+
+
+class GroupOAuthSyncToggleForm(BaseModel):
+    exclude_oauth_sync: bool
+
+
+@router.post('/id/{id}/oauth-sync', response_model=Optional[GroupResponse])
+async def set_group_oauth_sync(
+    request: Request,
+    id: str,
+    form_data: GroupOAuthSyncToggleForm,
+    user=Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Mark a group as excluded from (or re-included in) OAuth group sync.
+
+    Only users allowed to manage groups (admins, matching every other group
+    write endpoint) may toggle the marker. The endpoint validates that the
+    group still exists in this database, so a deleted or foreign group ID
+    cannot be targeted or re-injected. Toggling writes the marker only:
+    memberships and group permissions are unchanged, so existing members do
+    not gain or lose access as a side effect.
+    """
+    try:
+        group = await Groups.set_group_exclude_oauth_sync(id, form_data.exclude_oauth_sync, db=db)
+        if group is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=ERROR_MESSAGES.NOT_FOUND,
+            )
+        await publish_event(
+            request,
+            EVENTS.GROUP_UPDATED,
+            actor=user,
+            subject_id=id,
+            data={'exclude_oauth_sync': form_data.exclude_oauth_sync},
+        )
+        return GroupResponse(
+            **group.model_dump(),
+            member_count=await Groups.get_group_member_count_by_id(group.id, db=db),
+        )
+    except GroupHierarchyError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.exception(f'Error toggling OAuth sync exclusion for group {id}: {e}')
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ERROR_MESSAGES.DEFAULT(e, 'Error updating group'),
+        )
+
+
 # Add User To Group By User Id And Group Id
 
 

@@ -166,6 +166,41 @@ export const updateGroupById = async (token: string, id: string, group: object) 
 	return res;
 };
 
+export const setGroupOAuthSyncExclusion = async (
+	token: string,
+	id: string,
+	exclude_oauth_sync: boolean
+) => {
+	let error = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/groups/id/${id}/oauth-sync`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify({
+			exclude_oauth_sync
+		})
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.catch((err) => {
+			error = err.detail;
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
 export const deleteGroupById = async (token: string, id: string) => {
 	let error = null;
 

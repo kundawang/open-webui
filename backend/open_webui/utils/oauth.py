@@ -1829,10 +1829,24 @@ class OAuthManager(OAuthSessionRefresher):
         log.debug("User's current groups: %s", [g.name for g in user_current_groups])
         log.debug('All groups available in OpenWebUI: %s', [g.name for g in all_available_groups])
 
+        # Groups carrying the per-group "exclude OAuth sync" marker are
+        # manually maintained. Reconciliation must leave their memberships
+        # alone in both directions: no removal when the IdP drops the group
+        # and no automatic addition when the claim happens to name it.
+        oauth_sync_excluded_ids = {
+            group_model.id for group_model in all_available_groups if getattr(group_model, 'exclude_oauth_sync', False)
+        }
+        if oauth_sync_excluded_ids:
+            log.debug(
+                'Skipping OAuth group reconciliation for excluded group IDs: %s',
+                sorted(oauth_sync_excluded_ids),
+            )
+
         # Remove groups that user is no longer a part of
         for group_model in user_current_groups:
             if (
-                user_oauth_groups
+                group_model.id not in oauth_sync_excluded_ids
+                and user_oauth_groups
                 and group_model.name not in user_oauth_groups
                 and not is_in_blocked_groups(group_model.name, blocked_groups)
             ):
@@ -1867,7 +1881,8 @@ class OAuthManager(OAuthSessionRefresher):
         # Add user to new groups
         for group_model in all_available_groups:
             if (
-                user_oauth_groups
+                group_model.id not in oauth_sync_excluded_ids
+                and user_oauth_groups
                 and group_model.name in user_oauth_groups
                 and not any(gm.name == group_model.name for gm in user_current_groups)
                 and not is_in_blocked_groups(group_model.name, blocked_groups)

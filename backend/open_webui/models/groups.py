@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     Column,
     ForeignKey,
     Index,
@@ -51,6 +52,12 @@ class Group(Base):
 
     permissions = Column(JSON, nullable=True)
 
+    # Per-group opt-out for external (OAuth/IdP) group reconciliation.
+    # When True, login sync must neither add nor remove this group's
+    # memberships; the group stays manually maintained. Defaults to False so
+    # every existing mapped group keeps being reconciled by the IdP.
+    exclude_oauth_sync = Column(Boolean, nullable=False, default=False, server_default=text('false'))
+
     created_at = Column(BigInteger)
     updated_at = Column(BigInteger)
 
@@ -67,6 +74,8 @@ class GroupModel(BaseModel):
     meta: Optional[dict] = None
 
     permissions: Optional[dict] = None
+
+    exclude_oauth_sync: bool = False
 
     created_at: int  # timestamp in epoch
     updated_at: int  # timestamp in epoch
@@ -112,6 +121,7 @@ class GroupInfoResponse(BaseModel):
     name: str
     description: str
     member_count: Optional[int] = None
+    exclude_oauth_sync: bool = False
     created_at: int
     updated_at: int
 
@@ -122,6 +132,9 @@ class GroupForm(BaseModel):
     description: str
     permissions: Optional[dict] = None
     data: Optional[dict] = None
+    # None means "not supplied" on update: the stored marker is left untouched.
+    # Create callers that omit it get the column default (False).
+    exclude_oauth_sync: Optional[bool] = None
 
     @field_validator('name')
     @classmethod
@@ -665,23 +678,64 @@ class GroupTable:
     ) -> bool:
         async with hierarchy_transaction() as session:
             target = set((await session.execute(select(Group.id).where(Group.name.in_(group_names)))).scalars())
+            # Groups flagged as excluded from external sync are manually
+            # maintained. They are removed from the IdP-managed target so a
+            # name match can neither add the user nor drive reconciliation.
+            excluded = set(
+                (await session.execute(select(Group.id).where(Group.exclude_oauth_sync.is_(True)))).scalars()
+            )
+            managed_target = target - excluded
             previous = set(
                 (await session.execute(select(GroupMember.group_id).where(GroupMember.user_id == user_id))).scalars()
             )
+            # Existing memberships in excluded groups are preserved verbatim,
+            # even when the IdP no longer reports the group (or never did).
+            protected = previous & excluded
             await session.execute(
-                delete(GroupMember).where(GroupMember.user_id == user_id, GroupMember.group_id.in_(previous - target))
+                delete(GroupMember).where(
+                    GroupMember.user_id == user_id,
+                    GroupMember.group_id.in_(previous - managed_target - protected),
+                )
             )
             now = int(time.time())
             session.add_all(
                 [
                     GroupMember(id=str(uuid.uuid4()), group_id=gid, user_id=user_id, created_at=now, updated_at=now)
-                    for gid in target - previous
+                    for gid in managed_target - previous
                 ]
             )
-            await session.execute(update(Group).where(Group.id.in_(previous ^ target)).values(updated_at=now))
-        if previous != target:
+            affected_group_ids = (previous - managed_target - protected) | (managed_target - previous)
+            await session.execute(update(Group).where(Group.id.in_(affected_group_ids)).values(updated_at=now))
+            resulting = (previous & excluded) | managed_target
+        if previous != resulting:
             await refresh_group_sessions([user_id])
         return True
+
+    async def get_exclude_oauth_sync_group_ids(self, db: Optional[AsyncSession] = None) -> set[str]:
+        """Return the IDs of groups marked as excluded from OAuth/IdP sync."""
+        async with get_async_db_context(db) as db:
+            rows = await db.execute(select(Group.id).where(Group.exclude_oauth_sync.is_(True)))
+            return set(rows.scalars())
+
+    async def set_group_exclude_oauth_sync(
+        self, group_id: str, excluded: bool, db: Optional[AsyncSession] = None
+    ) -> Optional[GroupModel]:
+        """Toggle the per-group sync-exclusion marker.
+
+        Writes only the marker (and the row timestamp). Membership rows and the
+        group's permissions are intentionally untouched, so toggling never
+        changes what existing members can do. A missing/deleted group raises
+        ``GroupHierarchyError`` (404); callers can never use this to inject a
+        membership or revive a foreign/deleted group ID.
+        """
+        async with hierarchy_transaction() as session:
+            group = await session.get(Group, group_id)
+            if group is None:
+                raise GroupHierarchyError('Group not found.', 404)
+            group.exclude_oauth_sync = bool(excluded)
+            group.updated_at = int(time.time())
+            await session.flush()
+            return GroupModel.model_validate(group)
 
     async def add_users_to_group(
         self, id: str, user_ids: Optional[list[str]] = None, db: Optional[AsyncSession] = None

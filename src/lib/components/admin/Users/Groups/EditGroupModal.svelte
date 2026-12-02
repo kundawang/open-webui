@@ -76,6 +76,7 @@
 	export let name = '';
 	export let description = '';
 	export let data: Record<string, any> = {};
+	export let exclude_oauth_sync = false;
 
 	export let permissions = DEFAULT_PERMISSIONS;
 
@@ -87,7 +88,7 @@
 			description,
 			data,
 			permissions,
-			...(custom ? { parent_group_id } : {})
+			...(custom ? { parent_group_id, exclude_oauth_sync } : {})
 		};
 
 		try {
@@ -138,6 +139,8 @@
 				settings: { ...DEFAULT_PERMISSIONS.settings, ...loadedPermissions.settings }
 			};
 			data = structuredClone(group?.data ?? {});
+
+			exclude_oauth_sync = group?.exclude_oauth_sync ?? false;
 
 			userCount = group?.member_count ?? 0;
 		}
@@ -337,6 +340,7 @@
 										bind:name
 										bind:description
 										bind:data
+										bind:exclude_oauth_sync
 										{edit}
 										onDelete={() => {
 											showDeleteConfirmDialog = true;

@@ -11,6 +11,7 @@
 	import Check from '$lib/components/icons/Check.svelte';
 	import Search from '$lib/components/icons/Search.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
+	import Switch from '$lib/components/common/Switch.svelte';
 
 	const i18n = getContext<import('svelte/store').Writable<import('i18next').i18n>>('i18n');
 
@@ -18,6 +19,7 @@
 	export let color = '';
 	export let description = '';
 	export let data: Record<string, any> = {};
+	export let exclude_oauth_sync = false;
 
 	export let edit = false;
 	export let groupId: string | undefined = undefined;
@@ -293,6 +295,33 @@
 			</div>
 		</div>
 	</div>
+</div>
+
+<div class="flex flex-col w-full mt-2">
+	<div class="flex items-center justify-between gap-3">
+		<Tooltip
+			content={$i18n.t(
+				'When enabled, OAuth/OIDC and IdP group sync never adds or removes members of this group. Manual memberships are kept after every login and after IdP group changes.'
+			)}
+		>
+			<label for="group-exclude-oauth-sync" class="shrink-0 text-xs text-base-500">
+				{$i18n.t('Exclude from OAuth group sync')}
+			</label>
+		</Tooltip>
+		<Switch
+			id="group-exclude-oauth-sync"
+			bind:state={exclude_oauth_sync}
+			ariaLabel={$i18n.t('Exclude from OAuth group sync')}
+			tooltip={$i18n.t(
+				'When enabled, OAuth/OIDC and IdP group sync never adds or removes members of this group. Manual memberships are kept after every login and after IdP group changes.'
+			)}
+		/>
+	</div>
+	<p class="mt-1 text-xs leading-5 text-base-500">
+		{$i18n.t(
+			'Manual memberships in this group are preserved on OAuth login. Other mapped groups continue to be added and removed by the identity provider.'
+		)}
+	</p>
 </div>
 
 {#if edit}
