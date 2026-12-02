@@ -153,6 +153,30 @@ async def get_channel_member_user_ids(
 # and let there be room under this roof for everyone.
 
 
+async def check_group_channel_visibility_permission(
+    user: UserModel,
+    is_private: Optional[bool],
+    db: Optional[AsyncSession] = None,
+) -> None:
+    """Enforce the admin-assignable 'private group channels only' constraint.
+
+    Users without the 'features.public_channels' permission may not create public
+    group channels — including via channel duplication, which funnels through the
+    create endpoint — nor make an existing private group channel public. Admins
+    and unrestricted users follow the original rules.
+
+    The denial is intentionally generic: it must not reveal anything about the
+    channel or its (private) membership.
+    """
+    if is_private is True or user.role == 'admin':
+        return
+    if not await has_permission(user.id, 'features.public_channels', await Config.get('user.permissions'), db=db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
+
+
 async def check_channels_access(request: Request, user: Optional[UserModel] = None):
     """Dependency to ensure channels are globally enabled."""
     if not await Config.get('channels.enable'):
@@ -325,6 +349,11 @@ async def create_new_channel(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=ERROR_MESSAGES.UNAUTHORIZED,
         )
+
+    if form_data.type == 'group':
+        # Restricted users may only create private group channels. This also covers
+        # channel duplication, which creates a new channel with copied settings.
+        await check_group_channel_visibility_permission(user, form_data.is_private, db=db)
 
     form_data.access_grants = await filter_allowed_access_grants(
         await Config.get('user.permissions'),
@@ -776,6 +805,14 @@ async def update_channel_by_id(
 
     if channel.user_id != user.id and user.role != 'admin':
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.DEFAULT())
+
+    if channel.type == 'group':
+        # An omitted is_private must not silently widen an existing channel's visibility.
+        effective_is_private = form_data.is_private if form_data.is_private is not None else channel.is_private
+        if channel.is_private is True and effective_is_private is not True:
+            # Only block private -> public transitions; existing public channels
+            # keep their visibility (and remain editable) when the config changes.
+            await check_group_channel_visibility_permission(user, effective_is_private, db=db)
 
     try:
         await encryption.invalidate(id)

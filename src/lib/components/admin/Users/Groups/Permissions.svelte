@@ -1062,6 +1062,35 @@
 						</div>
 					</div>
 				{/if}
+
+				{#if permissions.features.channels}
+					<div class="ml-2 flex flex-col gap-2 pt-0.5 pb-1">
+						<div class="flex flex-col w-full">
+							<div class="flex w-full justify-between">
+								<Tooltip
+									content={$i18n.t(
+										'Allow creating public group channels and making private group channels public. Restricted users can only create private group channels.'
+									)}
+								>
+									<div class="self-center text-xs">
+										{$i18n.t('Public Channels')}
+									</div>
+								</Tooltip>
+								<Switch
+									bind:state={permissions.features.public_channels}
+									ariaLabel={$i18n.t('Public Channels')}
+								/>
+							</div>
+							{#if defaultPermissions?.features?.public_channels && !permissions.features.public_channels}
+								<div>
+									<div class="text-xs text-base-500">
+										{$i18n.t('This is a default user permission and will remain enabled.')}
+									</div>
+								</div>
+							{/if}
+						</div>
+					</div>
+				{/if}
 			</div>
 		{/if}
 

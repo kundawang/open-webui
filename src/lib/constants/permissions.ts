@@ -66,6 +66,7 @@ export const DEFAULT_PERMISSIONS = {
 		api_keys: false,
 		notes: true,
 		channels: true,
+		public_channels: true,
 		encrypted_channels: false,
 		folders: true,
 		web_search: true,

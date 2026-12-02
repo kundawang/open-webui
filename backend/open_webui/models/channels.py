@@ -920,7 +920,9 @@ class ChannelTable:
 
             channel.name = form_data.name
             channel.description = form_data.description
-            channel.is_private = form_data.is_private
+            if form_data.is_private is not None:
+                # Omitting is_private must not silently widen an existing channel's visibility.
+                channel.is_private = form_data.is_private
 
             channel.data = form_data.data
             channel.meta = form_data.meta

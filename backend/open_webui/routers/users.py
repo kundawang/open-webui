@@ -274,6 +274,7 @@ class FeaturesPermissions(BaseModel):
     api_keys: bool = False
     notes: bool = True
     channels: bool = True
+    public_channels: bool = True
     encrypted_channels: bool = False
     folders: bool = True
 

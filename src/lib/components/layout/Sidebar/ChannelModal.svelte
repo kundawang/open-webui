@@ -19,6 +19,7 @@
 	import XMark from './icons/XMark.svelte';
 	import MemberSelector from '$lib/components/workspace/common/MemberSelector.svelte';
 	import Visibility from '$lib/components/workspace/common/Visibility.svelte';
+	import LockClosed from '$lib/components/icons/LockClosed.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import WebhooksModal from '$lib/components/channel/WebhooksModal.svelte';
 
@@ -40,6 +41,18 @@
 	let userIds = [];
 
 	let loading = false;
+
+	// Restricted users may only create private group channels and may not make an
+	// existing private group channel public. An already-public channel keeps its
+	// visibility (the server enforces the same rule).
+	$: canMakePublic =
+		$user?.role === 'admin' ||
+		($user?.permissions?.features?.public_channels ?? true) ||
+		(edit && channel?.type === 'group' && channel?.is_private === false);
+
+	$: if (!canMakePublic && type === 'group') {
+		isPrivate = true;
+	}
 
 	$: if (name) {
 		name = name.replace(/\s/g, '-').toLocaleLowerCase();
@@ -266,12 +279,28 @@
 									}}
 								/>
 							{:else if type === 'group'}
-								<Visibility
-									state={isPrivate ? 'private' : 'public'}
-									onChange={(value: string) => {
-										isPrivate = value === 'private';
-									}}
-								/>
+								{#if canMakePublic}
+									<Visibility
+										state={isPrivate ? 'private' : 'public'}
+										onChange={(value: string) => {
+											isPrivate = value === 'private';
+										}}
+									/>
+								{:else}
+									<Tooltip
+										content={$i18n.t(
+											'Public group channels are restricted by the admin. New group channels are private.'
+										)}
+										placement="top-start"
+									>
+										<div
+											class="-mx-1 flex h-9 items-center gap-2 rounded-xl bg-base-50/60 px-3 text-[0.8125rem] font-medium text-base-500 dark:bg-base-0/[0.03] dark:text-base-400"
+										>
+											<LockClosed className="size-3.5" />
+											<span>{$i18n.t('Private')}</span>
+										</div>
+									</Tooltip>
+								{/if}
 							{/if}
 						</div>
 					{/if}

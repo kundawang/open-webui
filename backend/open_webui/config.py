@@ -1956,6 +1956,12 @@ USER_PERMISSIONS_FEATURES_NOTES = os.getenv('USER_PERMISSIONS_FEATURES_NOTES', '
 
 USER_PERMISSIONS_FEATURES_CHANNELS = os.getenv('USER_PERMISSIONS_FEATURES_CHANNELS', 'True').lower() == 'true'
 
+# On by default to preserve existing behavior; admins can revoke it (globally via
+# default user permissions, or per group) to restrict members to private group channels.
+USER_PERMISSIONS_FEATURES_PUBLIC_CHANNELS = (
+    os.getenv('USER_PERMISSIONS_FEATURES_PUBLIC_CHANNELS', 'True').lower() == 'true'
+)
+
 USER_PERMISSIONS_FEATURES_ENCRYPTED_CHANNELS = (
     os.getenv('USER_PERMISSIONS_FEATURES_ENCRYPTED_CHANNELS', 'False').lower() == 'true'
 )
@@ -2048,6 +2054,7 @@ DEFAULT_USER_PERMISSIONS = {
         'notes': USER_PERMISSIONS_FEATURES_NOTES,
         'folders': USER_PERMISSIONS_FEATURES_FOLDERS,
         'channels': USER_PERMISSIONS_FEATURES_CHANNELS,
+        'public_channels': USER_PERMISSIONS_FEATURES_PUBLIC_CHANNELS,
         'encrypted_channels': USER_PERMISSIONS_FEATURES_ENCRYPTED_CHANNELS,
         # Chat features
         'web_search': USER_PERMISSIONS_FEATURES_WEB_SEARCH,
