@@ -87,13 +87,16 @@ def _workflow_nodes(nodes: Any) -> list[dict]:
         node_ids = node.get('node_ids') or []
         if isinstance(node_ids, str):
             node_ids = [node_id.strip() for node_id in node_ids.split(',') if node_id.strip()]
-        normalized.append(
-            {
-                'type': str(node.get('type') or ''),
-                'key': str(node.get('key') or ''),
-                'node_ids': [str(node_id) for node_id in node_ids],
-            }
-        )
+        normalized_node = {
+            'type': str(node.get('type') or ''),
+            'key': str(node.get('key') or ''),
+            'node_ids': [str(node_id) for node_id in node_ids],
+        }
+        # A declared static value (e.g. the configured state of a BOOL switch).
+        # An unset/empty value is dropped so the workflow graph's own default survives.
+        if node.get('value') is not None and node.get('value') != '':
+            normalized_node['value'] = node.get('value')
+        normalized.append(normalized_node)
     return normalized
 
 

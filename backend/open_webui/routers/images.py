@@ -8,10 +8,9 @@ import mimetypes
 import re
 import uuid
 from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
-from urllib.parse import quote, urlparse
+from typing import Any
+from urllib.parse import urlparse
 
 import aiofiles
 import aiohttp
@@ -26,7 +25,6 @@ from open_webui.config import (
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import AIOHTTP_CLIENT_ALLOW_REDIRECTS, AIOHTTP_CLIENT_SESSION_SSL
 from open_webui.events import EVENTS, publish_event
-from open_webui.internal.db import get_async_session
 from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.retrieval.web.utils import assert_identity_encoding, get_ssrf_safe_session, validate_url
@@ -38,10 +36,13 @@ from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.comfyui import (
     ComfyUICreateImageForm,
     ComfyUIEditImageForm,
+    ComfyUINodeInput,
     ComfyUIWorkflow,
     comfyui_create_image,
     comfyui_edit_image,
     comfyui_upload_image,
+    harvest_flat_bools,
+    plan_comfyui_image_uploads,
 )
 from open_webui.utils.images.connections import (
     DEFAULT_GEMINI_IMAGE_MODEL,
@@ -59,7 +60,6 @@ from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.session_pool import get_session
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
 
@@ -390,12 +390,17 @@ async def get_connection_models(request: Request, user=Depends(get_admin_user)):
 
 
 class CreateImageForm(BaseModel):
+    model_config = ConfigDict(extra='allow')
+
     model: str | None = None
     prompt: str
     size: str | None = None
     n: int = 1
     steps: int | None = None
     negative_prompt: str | None = None
+    # Configurable ComfyUI BOOL switches, keyed by the declared input key or node id.
+    # Values may be real booleans or strict-coercible strings such as "false".
+    bools: dict[str, Any] | None = None
 
 
 GenerateImageForm = CreateImageForm  # Alias for backward compatibility
@@ -735,14 +740,23 @@ async def image_generations(
             if form_data.negative_prompt is not None:
                 data['negative_prompt'] = form_data.negative_prompt
 
+            workflow_nodes = connection_config.get('nodes') or []
+            node_models = [ComfyUINodeInput.model_validate(node) for node in workflow_nodes]
+            request_bools = harvest_flat_bools(
+                form_data.bools,
+                getattr(form_data, '__pydantic_extra__', None),
+                node_models,
+            )
+
             form_data = ComfyUICreateImageForm(
                 **{
                     'workflow': ComfyUIWorkflow(
                         **{
                             'workflow': connection_config.get('workflow') or '',
-                            'nodes': connection_config.get('nodes') or [],
+                            'nodes': workflow_nodes,
                         }
                     ),
+                    'bools': request_bools,
                     **data,
                 }
             )
@@ -880,6 +894,8 @@ async def load_url_image(data: str, user) -> str:
 
 
 class EditImageForm(BaseModel):
+    model_config = ConfigDict(extra='allow')
+
     image: str | list[str]  # base64-encoded image(s) or URL(s)
     prompt: str
     model: str | None = None
@@ -887,6 +903,8 @@ class EditImageForm(BaseModel):
     n: int | None = None
     negative_prompt: str | None = None
     background: str | None = None
+    # Configurable ComfyUI BOOL switches, keyed by the declared input key or node id.
+    bools: dict[str, Any] | None = None
 
 
 @router.post('/edit')
@@ -1102,13 +1120,32 @@ async def image_edits(
             return images
 
         elif connection['type'] == 'comfyui':
+            edit_workflow_raw = connection_config.get('edit_workflow') or ''
+            edit_nodes_raw = connection_config.get('edit_nodes') or []
+            edit_node_models = [ComfyUINodeInput.model_validate(node) for node in edit_nodes_raw]
+            edit_workflow = JSONCodec.loads(edit_workflow_raw) if edit_workflow_raw else {}
+
+            # Explicit per-request switch state (top-level "bools" or flat fields
+            # named after a declared BOOL mapping), merged with the declaration defaults.
+            request_bools = harvest_flat_bools(
+                form_data.bools,
+                getattr(form_data, '__pydantic_extra__', None),
+                edit_node_models,
+            )
+
+            if isinstance(form_data.image, str):
+                inbound_images = [form_data.image]
+            elif isinstance(form_data.image, list):
+                inbound_images = [img for img in form_data.image if img]
+            else:
+                inbound_images = []
+
+            # A BOOL switch resolved to false closes its reference branch: skip the
+            # paired image slot(s) entirely -- zero uploads, no placeholder image.
+            upload_indexes = plan_comfyui_image_uploads(inbound_images, edit_node_models, edit_workflow, request_bools)
+
             try:
-                files = []
-                if isinstance(form_data.image, str):
-                    files = [get_image_file_item(form_data.image)]
-                elif isinstance(form_data.image, list):
-                    for img in form_data.image:
-                        files.append(get_image_file_item(img))
+                files = [get_image_file_item(inbound_images[index]) for index in upload_indexes]
 
                 # Upload images to ComfyUI and get their names
                 comfyui_images = []
@@ -1135,10 +1172,11 @@ async def image_edits(
                 **{
                     'workflow': ComfyUIWorkflow(
                         **{
-                            'workflow': connection_config.get('edit_workflow') or '',
-                            'nodes': connection_config.get('edit_nodes') or [],
+                            'workflow': edit_workflow_raw,
+                            'nodes': edit_nodes_raw,
                         }
                     ),
+                    'bools': request_bools,
                     **data,
                 }
             )

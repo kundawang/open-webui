@@ -25,7 +25,7 @@
 	} from '$lib/utils/images';
 
 	type ConnectionType = 'openai' | 'gemini' | 'comfyui' | 'automatic1111';
-	type WorkflowNode = { type: string; key: string; node_ids: string };
+	type WorkflowNode = { type: string; key: string; node_ids: string; value?: string };
 
 	export let onSubmit: Function = () => {};
 	export let onDelete: Function = () => {};
@@ -41,14 +41,18 @@
 		{ type: 'width', key: 'width', node_ids: '' },
 		{ type: 'height', key: 'height', node_ids: '' },
 		{ type: 'steps', key: 'steps', node_ids: '' },
-		{ type: 'seed', key: 'seed', node_ids: '' }
+		{ type: 'seed', key: 'seed', node_ids: '' },
+		// A BOOL input (e.g. a switch enabling a reference-image branch). Leave the
+		// node ids empty to keep the workflow's own default; the select sets an override.
+		{ type: 'bool', key: 'value', node_ids: '', value: '' }
 	];
 	const EDIT_WORKFLOW_NODES: WorkflowNode[] = [
 		{ type: 'image', key: 'image', node_ids: '' },
 		{ type: 'prompt', key: 'prompt', node_ids: '' },
 		{ type: 'model', key: 'unet_name', node_ids: '' },
 		{ type: 'width', key: 'width', node_ids: '' },
-		{ type: 'height', key: 'height', node_ids: '' }
+		{ type: 'height', key: 'height', node_ids: '' },
+		{ type: 'bool', key: 'value', node_ids: '', value: '' }
 	];
 
 	let connectionType: ConnectionType = 'openai';
@@ -115,23 +119,49 @@
 			: $i18n.t('Upload an edit workflow to edit images');
 	};
 
-	const mapNodes = (defaults: WorkflowNode[], saved: any[] = []) =>
-		defaults.map((node) => {
+	const mapNodes = (defaults: WorkflowNode[], saved: any[] = []) => {
+		const mapped = defaults.map((node) => {
 			const match = saved.find((n) => n.type === node.type) ?? node;
 			return {
 				type: match.type,
 				key: match.key,
-				node_ids: Array.isArray(match.node_ids) ? match.node_ids.join(',') : (match.node_ids ?? '')
+				node_ids: Array.isArray(match.node_ids)
+					? match.node_ids.join(',')
+					: (match.node_ids ?? ''),
+				value: match.value === undefined || match.value === null ? '' : String(match.value)
 			};
 		});
 
+		// Keep extra declared rows (e.g. additional BOOL switches) the defaults do not list.
+		const defaultTypes = new Set(defaults.map((node) => node.type));
+		for (const savedNode of saved) {
+			if (savedNode && typeof savedNode === 'object' && !defaultTypes.has(savedNode.type)) {
+				mapped.push({
+					type: String(savedNode.type ?? ''),
+					key: String(savedNode.key ?? ''),
+					node_ids: Array.isArray(savedNode.node_ids)
+						? savedNode.node_ids.join(',')
+						: (savedNode.node_ids ?? ''),
+					value:
+						savedNode.value === undefined || savedNode.value === null
+							? ''
+							: String(savedNode.value)
+				});
+			}
+		}
+		return mapped;
+	};
+
 	const toNodeConfig = (workflowNodes: WorkflowNode[]) =>
 		workflowNodes.map((node) => ({
-			...node,
+			type: node.type,
+			key: node.key,
 			node_ids: node.node_ids
 				.split(',')
 				.map((id) => id.trim())
-				.filter(Boolean)
+				.filter(Boolean),
+			// Only BOOL switches carry a configured value; an empty one defers to the workflow.
+			...(node.type === 'bool' && node.value !== '' ? { value: node.value } : {})
 		}));
 
 	const formatJSON = (value: any) => {

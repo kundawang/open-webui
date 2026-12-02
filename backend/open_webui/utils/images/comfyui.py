@@ -3,7 +3,7 @@ import logging
 import mimetypes
 import random
 import urllib.parse
-from typing import Optional
+from typing import Any
 
 import aiohttp
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL
@@ -141,10 +141,12 @@ async def comfyui_upload_image(image_file_item, base_url, api_key):
 
 
 class ComfyUINodeInput(BaseModel):
-    type: Optional[str] = None
+    type: str | None = None
     node_ids: list[str] = []
-    key: Optional[str] = 'text'
-    value: Optional[str] = None
+    key: str | None = 'text'
+    # Static value for an untyped mapping or a declared BOOL switch. Bool switches
+    # accept real booleans as well as the strings the admin UI / recorded bodies send.
+    value: Any | None = None
 
 
 class ComfyUIWorkflow(BaseModel):
@@ -154,15 +156,17 @@ class ComfyUIWorkflow(BaseModel):
 
 class ComfyUICreateImageForm(BaseModel):
     workflow: ComfyUIWorkflow
+    # Per-switch overrides keyed by the declared BOOL input key or ComfyUI node id.
+    bools: dict[str, Any] | None = None
 
     prompt: str
-    negative_prompt: Optional[str] = None
+    negative_prompt: str | None = None
     width: int
     height: int
     n: int = 1
 
-    steps: Optional[int] = None
-    seed: Optional[int] = None
+    steps: int | None = None
+    seed: int | None = None
 
 
 # Node types filled from the request field of the same name, with the input key used when none is set.
@@ -176,6 +180,116 @@ WORKFLOW_NODE_INPUT_KEYS = {
     'length': 'length',
     'fps': 'fps',
 }
+
+# BOOL switch values may arrive as JSON booleans or as strings (form bodies, recorded
+# request bodies). Python's truthiness would make the string "false" true, so parse by name.
+BOOL_SWITCH_TRUE_TOKENS = {'true', '1', 'yes', 'on', 'y', 't'}
+BOOL_SWITCH_FALSE_TOKENS = {'false', '0', 'no', 'off', 'n', 'f'}
+
+
+def coerce_bool_switch(value: Any) -> bool | None:
+    """Interpret a workflow BOOL switch value as a real ``bool``.
+
+    ``None`` and a blank string mean the switch was not provided; the caller keeps
+    the value already declared in the workflow graph. Real booleans pass through.
+    Unrecognized non-empty values raise ``ValueError`` instead of being guessed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token == '':
+            return None
+        if token in BOOL_SWITCH_TRUE_TOKENS:
+            return True
+        if token in BOOL_SWITCH_FALSE_TOKENS:
+            return False
+    raise ValueError(f'Invalid boolean switch value: {value!r}')
+
+
+def bool_override_for_node(node: ComfyUINodeInput, bools: dict[str, Any] | None) -> bool | None:
+    """The per-request switch override for *node*, looked up by its input key or node id."""
+    if not isinstance(bools, dict):
+        return None
+    identifiers = []
+    if node.key:
+        identifiers.append(str(node.key))
+    identifiers.extend(str(node_id) for node_id in node.node_ids)
+    for identifier in identifiers:
+        if identifier in bools:
+            return coerce_bool_switch(bools[identifier])
+    return None
+
+
+def resolve_bool_node_value(node: ComfyUINodeInput, workflow: dict, bools: dict[str, Any] | None) -> bool | None:
+    """Effective state of a BOOL mapping: request override > declared ``value`` > graph default.
+
+    Returns ``None`` when no source supplies a value, in which case the workflow's
+    own BOOL input is left exactly as recorded.
+    """
+    override = bool_override_for_node(node, bools)
+    if override is not None:
+        return override
+    if node.value is not None:
+        declared = coerce_bool_switch(node.value)
+        if declared is not None:
+            return declared
+    input_key = node.key or 'value'
+    for node_id in node.node_ids:
+        current = ((workflow.get(str(node_id)) or {}).get('inputs') or {}).get(input_key)
+        current_value = coerce_bool_switch(current)
+        if current_value is not None:
+            return current_value
+    return None
+
+
+def harvest_flat_bools(
+    bools: dict[str, Any] | None, extra: dict[str, Any] | None, nodes: list[ComfyUINodeInput]
+) -> dict[str, Any]:
+    """Merge a top-level ``bools`` map with flat request fields named after a BOOL mapping.
+
+    Recorded request bodies sometimes carry the switch as a flat field
+    (``{"use_reference": "false"}``). Such a field is only accepted when its name
+    matches a declared BOOL node's key or node id, so unrelated extra fields are ignored.
+    """
+    merged = dict(bools or {})
+    bool_nodes = [node for node in nodes if node.type == 'bool']
+    for key, value in (extra or {}).items():
+        if key in merged or not isinstance(value, (bool, int, float, str)):
+            continue
+        if any(
+            str(node.key or '') == str(key) or str(key) in [str(node_id) for node_id in node.node_ids]
+            for node in bool_nodes
+        ):
+            merged[key] = value
+    return merged
+
+
+def plan_comfyui_image_uploads(
+    images: list[str],
+    nodes: list[ComfyUINodeInput],
+    workflow: dict,
+    bools: dict[str, Any] | None = None,
+) -> list[int]:
+    """Indices of inbound images that must be uploaded to ComfyUI.
+
+    A BOOL switch resolved to ``False`` closes its reference branch; the image slot
+    paired with that switch is not uploaded, and no placeholder image is synthesized.
+    Slots pair by declaration order (k-th inbound image with the k-th declared BOOL
+    mapping). With no BOOL mapping resolved off, every image is uploaded, preserving
+    the historical text/image mapping behavior.
+    """
+    off_slot_indexes = set()
+    for index, node in enumerate(node for node in nodes if node.type == 'bool'):
+        if resolve_bool_node_value(node, workflow, bools) is False:
+            off_slot_indexes.add(index)
+    if not off_slot_indexes:
+        return list(range(len(images)))
+    return [index for index in range(len(images)) if index not in off_slot_indexes]
 
 
 def _apply_workflow_nodes(workflow, nodes, model, payload):
@@ -196,6 +310,18 @@ def _apply_workflow_nodes(workflow, nodes, model, payload):
         elif node.type == 'model':
             # No model (a connection without model IDs) runs the one the workflow sets.
             set_input(node, model or None)
+        elif node.type == 'bool':
+            # A configurable BOOL switch (e.g. whether the reference-image branch runs).
+            # Explicit request value wins; otherwise the declaration's configured value;
+            # neither present means "缺省" and the BOOL already in the graph is kept.
+            value = bool_override_for_node(node, getattr(payload, 'bools', None))
+            if value is None and node.value is not None:
+                value = coerce_bool_switch(node.value)
+            if value is None:
+                continue
+            input_key = node.key or 'value'
+            for node_id in node.node_ids:
+                workflow[node_id]['inputs'][input_key] = value
         elif node.type == 'image':
             image = getattr(payload, 'image', None)
             if isinstance(image, list):
@@ -239,15 +365,17 @@ async def comfyui_create_image(model: str, payload: ComfyUICreateImageForm, clie
 
 class ComfyUIEditImageForm(BaseModel):
     workflow: ComfyUIWorkflow
+    # Per-switch overrides keyed by the declared BOOL input key or ComfyUI node id.
+    bools: dict[str, Any] | None = None
 
     image: str | list[str]
     prompt: str
-    width: Optional[int] = None
-    height: Optional[int] = None
-    n: Optional[int] = None
+    width: int | None = None
+    height: int | None = None
+    n: int | None = None
 
-    steps: Optional[int] = None
-    seed: Optional[int] = None
+    steps: int | None = None
+    seed: int | None = None
 
 
 async def comfyui_edit_image(model: str, payload: ComfyUIEditImageForm, client_id, base_url, api_key):
@@ -280,17 +408,19 @@ async def comfyui_edit_image(model: str, payload: ComfyUIEditImageForm, client_i
 
 class ComfyUICreateVideoForm(BaseModel):
     workflow: ComfyUIWorkflow
+    # Per-switch overrides keyed by the declared BOOL input key or ComfyUI node id.
+    bools: dict[str, Any] | None = None
 
     prompt: str
-    negative_prompt: Optional[str] = None
-    image: Optional[str] = None  # starting frame, as a file name uploaded to ComfyUI
-    width: Optional[int] = None
-    height: Optional[int] = None
-    length: Optional[int] = None  # in frames
-    fps: Optional[float] = None
+    negative_prompt: str | None = None
+    image: str | None = None  # starting frame, as a file name uploaded to ComfyUI
+    width: int | None = None
+    height: int | None = None
+    length: int | None = None  # in frames
+    fps: float | None = None
 
-    steps: Optional[int] = None
-    seed: Optional[int] = None
+    steps: int | None = None
+    seed: int | None = None
 
 
 VIDEO_EXTENSIONS = ('.mp4', '.webm', '.mkv', '.mov', '.gif', '.webp')

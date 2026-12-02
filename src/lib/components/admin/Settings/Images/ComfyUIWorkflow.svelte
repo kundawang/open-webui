@@ -6,7 +6,7 @@
 
 	const i18n: any = getContext('i18n');
 
-	type WorkflowNode = { type: string; key: string; node_ids: string };
+	type WorkflowNode = { type: string; key: string; node_ids: string; value?: string };
 
 	export let id: string;
 	export let label: string;
@@ -93,7 +93,7 @@
 	{#if workflow}
 		<div class="flex flex-col gap-1.5 mt-1.5 text-xs">
 			{#each nodes as node}
-				<div class="flex w-full items-center">
+				<div class="flex w-full flex-wrap items-center gap-y-1.5">
 					<label
 						for={`${id}-node-${node.type}-key`}
 						class="capitalize line-clamp-1 w-20 shrink-0 text-base-400 dark:text-base-500"
@@ -125,6 +125,24 @@
 							bind:value={node.node_ids}
 						/>
 					</Tooltip>
+
+					{#if node.type === 'bool'}
+						<Tooltip
+							content={$i18n.t(
+								'Set the BOOL switch to On or Off, or keep the value saved in the workflow. Off disables the reference-image branch and skips its upload.'
+							)}
+						>
+							<select
+								class="{inputClass} w-28 shrink-0 cursor-pointer"
+								aria-label={$i18n.t('BOOL switch value')}
+								bind:value={node.value}
+							>
+								<option value="">{$i18n.t('Workflow default')}</option>
+								<option value="true">{$i18n.t('On (true)')}</option>
+								<option value="false">{$i18n.t('Off (false)')}</option>
+							</select>
+						</Tooltip>
+					{/if}
 				</div>
 			{/each}
 		</div>
