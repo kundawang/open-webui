@@ -1,0 +1,17 @@
+{
+  "id": "gen-dec-recorded-low-risk-0001",
+  "model": "typesafe/jev-1.14",
+  "provider": "TypeSafe",
+  "answers": {
+    "requires_confirmation": {
+      "type": "noul",
+      "noul": 0.08,
+      "confidence": 0.91
+    }
+  },
+  "usage": {
+    "input_tokens": 312,
+    "output_tokens": 0,
+    "cost": 0.000012
+  }
+}

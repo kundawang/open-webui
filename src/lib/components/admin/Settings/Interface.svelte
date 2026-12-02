@@ -601,15 +601,18 @@
 							>
 								<option value="">{$i18n.t('Default')}</option>
 								<option value="decisions">Decisions API</option>
+								<option value="openrouter">OpenRouter Decisions</option>
 							</SettingsSelect>
 						</AdminSettingRow>
-						{#if chatConfig.TOOL_PERMISSIONS_AUTO_ENGINE === 'decisions'}
+						{#if chatConfig.TOOL_PERMISSIONS_AUTO_ENGINE === 'decisions' || chatConfig.TOOL_PERMISSIONS_AUTO_ENGINE === 'openrouter'}
 							<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
 								<AdminSettingField
 									label={$i18n.t('settings.admin.interface.toolPermissionsDecisionsUrl.label')}
-									description={$i18n.t(
-										'settings.admin.interface.toolPermissionsDecisionsUrl.description'
-									)}
+									description={chatConfig.TOOL_PERMISSIONS_AUTO_ENGINE === 'openrouter'
+										? 'OpenRouter Decisions base URL, for example https://openrouter.ai/api/alpha; the review posts to {base}/decisions.'
+										: $i18n.t(
+												'settings.admin.interface.toolPermissionsDecisionsUrl.description'
+											)}
 									forId="tool-permissions-decisions-url"
 								>
 									<input
