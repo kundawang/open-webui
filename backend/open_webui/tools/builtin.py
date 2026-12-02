@@ -10,6 +10,7 @@ import asyncio
 import logging
 import ntpath
 import time
+import uuid
 from typing import Literal, Optional
 from urllib.parse import unquote
 
@@ -29,7 +30,14 @@ from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.models.memories import Memories
 from open_webui.models.messages import Message, Messages
-from open_webui.models.notes import NotePageConflict, Notes, get_content_files, get_page, matching_page
+from open_webui.models.notes import (
+    NotePageConflict,
+    Notes,
+    get_content_files,
+    get_page,
+    matching_page,
+    subtree_ids,
+)
 from open_webui.models.users import UserModel, Users, UserSettings
 from open_webui.retrieval.utils import filter_source_metadata, get_content_from_url
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
@@ -1348,7 +1356,8 @@ async def view_note(
 
     :param note_id: The ID of the note to retrieve
     :param page_id: Page to read; omit to inspect the complete note and its page directory
-    :return: JSON with the note's id, title, and full markdown content
+    :return: JSON with the note's id, title, full markdown content, the ordered pages tree
+        (stable id/title/parent_id) and pages_revision to pass to manage_note_pages.
     """
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
@@ -1382,6 +1391,8 @@ async def view_note(
                 'content': content,
                 'page_id': page['id'] if page else None,
                 'page_title': page['title'] if page else None,
+                # Tree version required by manage_note_pages' optimistic revision check.
+                'pages_revision': note.data.get('pages_revision', 0),
                 'pages': [
                     {'id': p['id'], 'title': p['title'], 'parent_id': p.get('parent_id')} for p in note.data['pages']
                 ],
@@ -1703,6 +1714,300 @@ async def replace_note_content(
     except Exception as e:
         log.exception(f'replace_note_content error: {e}')
         return JSONCodec.dumps({'error': str(e), 'code': 'unexpected_error'})
+
+
+# Note page tree tools
+
+NOTE_PAGE_ACTIONS = ('create', 'rename', 'duplicate', 'reorder', 'move', 'delete')
+NOTE_PAGE_TITLE_MAX_LENGTH = 200
+
+
+def _note_page_tree_projection(note) -> list[dict]:
+    """Stable, model-safe page-tree projection: stable ids, titles and parent links only."""
+    pages = (note.data or {}).get('pages') or []
+    return [{'id': page['id'], 'title': page['title'], 'parent_id': page.get('parent_id')} for page in pages]
+
+
+def _note_page_json(payload: dict) -> str:
+    return JSONCodec.dumps(payload, ensure_ascii=False)
+
+
+def _note_page_error(message: str, code: str, **extra) -> str:
+    return _note_page_json({'error': message, 'code': code, **extra})
+
+
+def _as_confirm_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {'true', '1', 'yes', 'confirm', 'confirmed'}
+    return bool(value)
+
+
+def _optional_uuid(value: Optional[str], field: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{field} must be a UUID string')
+    try:
+        uuid.UUID(value.strip())
+    except (ValueError, AttributeError) as exc:
+        raise ValueError(f'{field} must be a valid UUID') from exc
+    return value.strip()
+
+
+async def manage_note_pages(
+    note_id: str,
+    action: Literal['create', 'rename', 'duplicate', 'reorder', 'move', 'delete'],
+    revision: int,
+    page_id: Optional[str] = None,
+    new_id: Optional[str] = None,
+    parent_id: Optional[str] = None,
+    before_id: Optional[str] = None,
+    title: Optional[str] = None,
+    order: Optional[list[str]] = None,
+    confirm: bool = False,
+    __request__: Request = None,
+    __user__: dict = None,
+) -> str:
+    """
+    Manage the page tree of a multi-page note with the same operations as the note editor:
+    create, rename, duplicate, reorder, move (with optional before anchor), or delete pages.
+    Read the note first with view_note to obtain stable page ids, titles, parent links and
+    the current pages_revision; pass that revision on every write and use the revision and
+    pages returned by each successful call for the next one.
+
+    Parameters are restricted to the page-tree operation: action is one of the six listed
+    values, ids are page UUIDs (the default page id is "main"), titles are at most 200
+    characters, and order must list every page id exactly once with "main" first.
+    Moving a page into itself or one of its subpages is rejected as a cycle.
+    The default page "main" can never be moved or deleted, and a note always keeps one page.
+
+    Deletion requires the existing human confirmation step: call with action="delete" and
+    confirm omitted/false first. The result is a confirmation preview (status
+    "confirmation_required") with the page title and the subpages that will be promoted;
+    show it to the user and, only after the user confirms in the note UI/chat, call again
+    with the same note_id, page_id and latest revision and confirm=true. The tool never
+    deletes on the unconfirmed first call.
+
+    Every call re-checks the current user's write permission for the note and the supplied
+    pages revision against the freshly stored tree; a stale revision returns code
+    "page_conflict" with the current revision and tree so the call can be retried after a
+    fresh view_note. Access-denied responses never include page titles or the tree.
+
+    :param note_id: The ID of the note whose page tree to manage (from search_notes/view_note).
+    :param action: One of create, rename, duplicate, reorder, move, delete.
+    :param revision: Current note data.pages_revision from view_note or the previous tool result.
+    :param page_id: Page to rename, duplicate, move or delete; required for those actions.
+    :param new_id: UUID for a created/duplicated page root. Omit to let the tool generate a stable id.
+        Reusing the same new_id for an identical retry does not create a duplicate page.
+    :param parent_id: Destination parent page id for create/move; null or omitted for the top level.
+    :param before_id: Optional sibling page id the moved page is inserted before (same destination parent).
+    :param title: New page title for create/rename (1-200 characters, non-empty after trimming).
+    :param order: Full preorder page-id list for reorder; each page exactly once, "main" first.
+    :param confirm: Must be true for action="delete" after the human confirmation preview is approved.
+    :return: JSON with status, action, stable page_id, new revision and the updated ordered pages tree.
+    """
+    if __request__ is None:
+        return _note_page_error('Request context not available', 'request_context_missing')
+
+    if not __user__:
+        return _note_page_error('User context not available', 'user_context_missing')
+
+    user_id = __user__.get('id')
+    try:
+        if not isinstance(note_id, str) or not note_id.strip():
+            return _note_page_error('note_id is required', 'invalid_parameters')
+        note_id = note_id.strip()
+
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            return _note_page_error('revision must be a non-negative integer', 'invalid_revision')
+
+        if action not in NOTE_PAGE_ACTIONS:
+            return _note_page_error(f'Unknown page action: {action}', 'invalid_action')
+
+        # Re-read the authoritative note on every call; permission and version checks
+        # always run against current stored state, never against model-supplied data.
+        note = await Notes.get_note_by_id(note_id)
+        if not note:
+            return _note_page_error('Note not found', 'not_found')
+
+        if __user__.get('role') != 'admin' and not await has_note_access(user_id, note, 'write'):
+            # Do not reveal this note's page titles or structure to a caller without write access.
+            return _note_page_error('Write access denied', 'write_access_denied')
+
+        data = note.data or {}
+        pages = data.get('pages') or []
+        current_revision = int(data.get('pages_revision') or 0)
+        tree = _note_page_tree_projection(note)
+
+        if revision != current_revision:
+            return _note_page_error(
+                f'Page tree changed since revision {revision} (current revision {current_revision}); '
+                'read the note again with view_note and retry with the current revision',
+                'page_conflict',
+                current_revision=current_revision,
+                pages=tree,
+            )
+
+        normalized_parent = parent_id.strip() if isinstance(parent_id, str) and parent_id.strip() else None
+        normalized_before = before_id.strip() if isinstance(before_id, str) and before_id.strip() else None
+        confirmed = _as_confirm_bool(confirm)
+        page_ids = {page['id'] for page in pages}
+
+        # ---- Action-specific restricted parameter validation -----------------
+        operation_kwargs: dict = {'action': action, 'revision': revision}
+        target_page_id = page_id if isinstance(page_id, str) and page_id.strip() else None
+
+        if action in ('create', 'rename'):
+            if not isinstance(title, str) or not title.strip():
+                return _note_page_error('Page title is required', 'invalid_title')
+            title = title.strip()
+            if len(title) > NOTE_PAGE_TITLE_MAX_LENGTH:
+                return _note_page_error(
+                    f'Page title must be at most {NOTE_PAGE_TITLE_MAX_LENGTH} characters', 'invalid_title'
+                )
+            operation_kwargs['title'] = title
+
+        if action == 'create':
+            try:
+                operation_kwargs['new_id'] = _optional_uuid(new_id, 'new_id') or str(uuid.uuid4())
+            except ValueError as exc:
+                return _note_page_error(str(exc), 'invalid_parameters')
+            if normalized_parent is not None and normalized_parent not in page_ids:
+                return _note_page_error('Parent page no longer exists', 'invalid_parent', pages=tree)
+            operation_kwargs['parent_id'] = normalized_parent
+            target_page_id = operation_kwargs['new_id']
+
+        elif action == 'rename':
+            if target_page_id is None or target_page_id not in page_ids:
+                return _note_page_error('Page no longer exists', 'page_not_found', pages=tree)
+            operation_kwargs['page_id'] = target_page_id
+
+        elif action == 'duplicate':
+            if target_page_id is None or target_page_id not in page_ids:
+                return _note_page_error('Page no longer exists', 'page_not_found', pages=tree)
+            try:
+                operation_kwargs['new_id'] = _optional_uuid(new_id, 'new_id') or str(uuid.uuid4())
+            except ValueError as exc:
+                return _note_page_error(str(exc), 'invalid_parameters')
+            operation_kwargs['page_id'] = target_page_id
+            target_page_id = operation_kwargs['new_id']
+
+        elif action == 'reorder':
+            if not isinstance(order, list) or not order or not all(isinstance(item, str) for item in order):
+                return _note_page_error('order must be a list of page id strings', 'invalid_order', pages=tree)
+            if len(order) != len(pages) or set(order) != page_ids:
+                return _note_page_error('order must contain every page id exactly once', 'invalid_order', pages=tree)
+            if order[0] != 'main':
+                return _note_page_error('The default page must stay first', 'invalid_order', pages=tree)
+            operation_kwargs['order'] = order
+
+        elif action == 'move':
+            if target_page_id is None or target_page_id not in page_ids:
+                return _note_page_error('Page no longer exists', 'page_not_found', pages=tree)
+            if target_page_id == 'main':
+                return _note_page_error('The default page cannot be moved', 'default_page_protected')
+            if normalized_parent is not None and normalized_parent not in page_ids:
+                return _note_page_error('Parent page no longer exists', 'invalid_parent', pages=tree)
+            branch_ids = subtree_ids(pages, target_page_id)
+            if normalized_parent in branch_ids:
+                return _note_page_error(
+                    'A page cannot be moved into itself or one of its subpages (cycle rejected)',
+                    'cycle_detected',
+                    page_id=target_page_id,
+                    pages=tree,
+                )
+            if normalized_before is not None and normalized_before not in page_ids:
+                return _note_page_error('Anchor page no longer exists', 'invalid_before', pages=tree)
+            operation_kwargs.update(page_id=target_page_id, parent_id=normalized_parent, before_id=normalized_before)
+
+        elif action == 'delete':
+            if target_page_id is None or target_page_id not in page_ids:
+                return _note_page_error('Page no longer exists', 'page_not_found', pages=tree)
+            if target_page_id == 'main':
+                return _note_page_error('The default page cannot be deleted', 'default_page_protected')
+            if len(pages) <= 1:
+                return _note_page_error('A note must have at least one page', 'last_page_protected')
+
+            page = next(page for page in pages if page['id'] == target_page_id)
+            promoted_page_ids = [p['id'] for p in pages if p.get('parent_id') == target_page_id]
+
+            # Existing human-confirmation step, mirrored from the note editor's ConfirmDialog:
+            # the unconfirmed call only returns a preview and performs no write.
+            if not confirmed:
+                return _note_page_json(
+                    {
+                        'status': 'confirmation_required',
+                        'code': 'confirmation_required',
+                        'action': 'delete',
+                        'note_id': note.id,
+                        'page_id': target_page_id,
+                        'page_title': page.get('title'),
+                        'revision': current_revision,
+                        'promoted_page_ids': promoted_page_ids,
+                        'message': (
+                            'Deleting a page is irreversible. Its direct subpages are kept and moved up one level. '
+                            'Ask the user to confirm this deletion, then call manage_note_pages again with the same '
+                            'note_id, page_id and the latest revision and confirm=true.'
+                        ),
+                    }
+                )
+
+            operation_kwargs['page_id'] = target_page_id
+
+        # ---- Persist through the same page-operation path as the HTTP API -----
+        from open_webui.models.notes import NotePageOperation, NoteUpdateForm
+
+        operation = NotePageOperation(**operation_kwargs)
+        form = NoteUpdateForm(page_operation=operation)
+        updated_note = await Notes.update_note_by_id(note_id, form)
+
+        if not updated_note:
+            return _note_page_error('Failed to update note pages', 'update_failed')
+
+        updated_revision = int((updated_note.data or {}).get('pages_revision') or 0)
+        updated_tree = _note_page_tree_projection(updated_note)
+
+        # Best-effort live collaboration updates; the committed result above is authoritative.
+        try:
+            await close_changed_note_documents(note, updated_note)
+            await _emit_note_updated(__request__, __user__, updated_note)
+        except Exception:
+            log.warning('manage_note_pages: note update broadcast failed for %s', note_id, exc_info=True)
+
+        return _note_page_json(
+            {
+                'status': 'success',
+                'code': 'ok',
+                'action': action,
+                'note_id': updated_note.id,
+                'page_id': target_page_id,
+                'revision': updated_revision,
+                'pages': updated_tree,
+            }
+        )
+    except NotePageConflict as e:
+        log.info(f'manage_note_pages conflict for note {note_id}: {e}')
+        fresh = await Notes.get_note_by_id(note_id)
+        return _note_page_error(
+            str(e),
+            'page_conflict',
+            current_revision=int(((fresh.data or {}).get('pages_revision') or 0)) if fresh else None,
+            pages=_note_page_tree_projection(fresh) if fresh else [],
+        )
+    except ValueError as e:
+        message = str(e)
+        code = 'cycle_detected' if 'nested inside itself' in message else 'invalid_page_operation'
+        log.info(f'manage_note_pages rejected operation for note {note_id}: {message}')
+        return _note_page_error(message, code)
+    except Exception as e:
+        log.exception(f'manage_note_pages error: {e}')
+        return _note_page_error(str(e), 'unexpected_error')
+
+
+# Backwards/alias-friendly name for callers that mirror the /notes/{id}/pages/update endpoint.
+update_note_pages = manage_note_pages
 
 
 # Chats tools

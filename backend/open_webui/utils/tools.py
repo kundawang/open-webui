@@ -74,6 +74,7 @@ from open_webui.tools.builtin import (
     list_knowledge_bases,
     list_memories,
     list_memory_paths,
+    manage_note_pages,
     notify,
     query_chat_files,
     query_knowledge_bases,
@@ -922,13 +923,13 @@ async def get_builtin_tools(
     ):
         builtin_functions.append(execute_code)
 
-    # Notes tools - search, view, create, and update user's notes
+    # Notes tools - search, view, create, update content, and manage the page tree
     if (
         (is_note_chat or is_builtin_tool_enabled('notes'))
         and config.get('notes.enable')
         and await has_user_permission('notes')
     ):
-        builtin_functions.extend([search_notes, view_note, write_note, replace_note_content])
+        builtin_functions.extend([search_notes, view_note, write_note, replace_note_content, manage_note_pages])
 
     # Channels tools - search channels and messages
     if is_builtin_tool_enabled('channels') and config.get('channels.enable') and await has_user_permission('channels'):

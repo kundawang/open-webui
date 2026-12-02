@@ -64,6 +64,28 @@ async def check_notes_access(user: UserModel, db: AsyncSession):
         )
 
 
+def note_chat_system_prompt(note_id: str) -> str:
+    """System guidance for the hidden chat attached to a note.
+
+    The page-tree tool mirrors the editor's operations and its delete confirmation,
+    so the agent can organize multi-page notes without bypassing permissions or versions.
+    """
+    return (
+        f'CONTEXT:\nCurrent note id: {note_id}\n'
+        'This chat is attached to the current note.\n'
+        'For edit requests like make this concise, rewrite, enhance, shorten, or update: '
+        'call view_note then replace_note_content.\n'
+        'For page-tree changes (create, rename, duplicate, reorder, move, or delete pages): '
+        'call manage_note_pages with the action, the stable page ids from view_note, and the '
+        'current pages_revision returned by view_note or the previous manage_note_pages result.\n'
+        'Moving a page into itself or one of its subpages is rejected as a cycle. '
+        'For delete, first call manage_note_pages with action="delete" and confirm omitted; '
+        'show the returned confirmation preview to the user and, only after the user confirms, '
+        'call again with the same page_id and latest revision and confirm=true.\n'
+        'Do not say an edit or page change is done unless the tool returns status success.'
+    )
+
+
 def truncate_note_data(data: Optional[dict], max_length: int = 1000, query: str = '') -> Optional[dict]:
     if not data:
         return data
@@ -451,12 +473,7 @@ async def get_note_chat_by_id(
             del params['note_id']
             changed = True
 
-        system = (
-            f'CONTEXT:\nCurrent note id: {note.id}\n'
-            'This chat is attached to the current note.\n'
-            'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then replace_note_content.\n'
-            'Do not say an edit is done unless replace_note_content succeeds.'
-        )
+        system = note_chat_system_prompt(note.id)
         if params.get('system') != system:
             params['system'] = system
             changed = True
@@ -477,14 +494,7 @@ async def get_note_chat_by_id(
                 'id': chat_id,
                 'title': 'Chat',
                 'models': [''],
-                'params': {
-                    'system': (
-                        f'CONTEXT:\nCurrent note id: {note.id}\n'
-                        'This chat is attached to the current note.\n'
-                        'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then replace_note_content.\n'
-                        'Do not say an edit is done unless replace_note_content succeeds.'
-                    )
-                },
+                'params': {'system': note_chat_system_prompt(note.id)},
                 'history': {'messages': {}, 'currentId': None},
                 'messages': [],
                 'tags': [],
@@ -526,12 +536,7 @@ async def get_note_chats_by_id(
             del params['note_id']
             changed = True
 
-        system = (
-            f'CONTEXT:\nCurrent note id: {note.id}\n'
-            'This chat is attached to the current note.\n'
-            'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then replace_note_content.\n'
-            'Do not say an edit is done unless replace_note_content succeeds.'
-        )
+        system = note_chat_system_prompt(note.id)
         if params.get('system') != system:
             params['system'] = system
             changed = True
@@ -569,14 +574,7 @@ async def create_note_chat_by_id(
                 'id': chat_id,
                 'title': 'Chat',
                 'models': [''],
-                'params': {
-                    'system': (
-                        f'CONTEXT:\nCurrent note id: {note.id}\n'
-                        'This chat is attached to the current note.\n'
-                        'For edit requests like make this concise, rewrite, enhance, shorten, or update: call view_note then replace_note_content.\n'
-                        'Do not say an edit is done unless replace_note_content succeeds.'
-                    )
-                },
+                'params': {'system': note_chat_system_prompt(note.id)},
                 'history': {'messages': {}, 'currentId': None},
                 'messages': [],
                 'tags': [],

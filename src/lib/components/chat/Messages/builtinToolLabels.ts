@@ -71,6 +71,8 @@ const labels = (t: Translate, name: string): Labels | null => {
 			return [t('Creating note'), t('Created note'), t('Failed to create note')];
 		case 'replace_note_content':
 			return [t('Updating note'), t('Updated note'), t('Failed to update note')];
+		case 'manage_note_pages':
+			return [t('Organizing note pages'), t('Updated note pages'), t('Failed to update note pages')];
 
 		// Knowledge
 		case 'list_knowledge':
