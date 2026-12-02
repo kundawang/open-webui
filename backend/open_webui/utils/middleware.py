@@ -18,7 +18,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 from aiocache import cached
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from open_webui.utils.machines import is_machine_ref, machine_id_of, strip_machine_prefix
 from open_webui.config import (
@@ -53,7 +53,13 @@ from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel, Users
-from open_webui.retrieval.utils import filter_source_metadata, get_sources_from_items
+from open_webui.retrieval.utils import (
+    RETRIEVAL_STATUS_FAILED,
+    RETRIEVAL_STATUS_PARTIAL,
+    RetrievalFailureError,
+    filter_source_metadata,
+    get_sources_from_items,
+)
 from open_webui.routers.images import (
     CreateImageForm,
     EditImageForm,
@@ -1747,11 +1753,39 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
     return form_data
 
 
+async def enforce_retrieval_failure_guard(retrieval_report: dict | None, event_emitter) -> None:
+    """Abort chat generation when every authorized knowledge index failed.
+
+    Raises a 503 HTTPException *before* the model is invoked so a total
+    retrieval outage can never be rendered as a sourced answer built on
+    empty evidence. Emits a user-visible status event first.
+    """
+    if not retrieval_report or retrieval_report.get('status') != RETRIEVAL_STATUS_FAILED:
+        return
+
+    failure_message = retrieval_report.get('message') or 'Knowledge base retrieval failed.'
+    await event_emitter(
+        {
+            'type': 'status',
+            'data': {
+                'action': 'retrieval_failed',
+                'description': failure_message,
+                'done': True,
+            },
+        }
+    )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={'message': failure_message, 'retrieval': retrieval_report},
+    )
+
+
 async def chat_completion_files_handler(
     request: Request, body: dict, extra_params: dict, user: UserModel
 ) -> tuple[dict, dict[str, list]]:
     __event_emitter__ = extra_params['__event_emitter__']
     sources = []
+    retrieval_report = None
 
     files = [item for item in (body.get('metadata', {}).get('files', None) or []) if item.get('type') != 'filesystem']
     if files:
@@ -1814,7 +1848,7 @@ async def chat_completion_files_handler(
                 'rag.full_context',
             )
             # Directly await async get_sources_from_items (no thread needed - fully async now)
-            sources = await get_sources_from_items(
+            sources, retrieval_report = await get_sources_from_items(
                 request=request,
                 items=files,
                 queries=queries,
@@ -1833,6 +1867,30 @@ async def chat_completion_files_handler(
                 hybrid_search=rag_config.get('rag.enable_hybrid_search'),
                 full_context=all_full_context or rag_config.get('rag.full_context'),
                 user=user,
+                return_retrieval_report=True,
+            )
+        except RetrievalFailureError as e:
+            # Every authorized knowledge index failed. This must be presented
+            # as an explicit retrieval failure — never as an empty evidence
+            # set that the model could answer over with fake sourcing.
+            log.error('chat_completion_files_handler: retrieval failed for all knowledge sources: %s', e)
+            retrieval_report = {
+                'status': RETRIEVAL_STATUS_FAILED,
+                'message': str(e),
+                'failed_collections': len(files),
+                'total_collections': len(files),
+                'available_collections': 0,
+            }
+            sources = []
+            await __event_emitter__(
+                {
+                    'type': 'status',
+                    'data': {
+                        'action': 'retrieval_failed',
+                        'description': str(e),
+                        'done': True,
+                    },
+                }
             )
         except Exception as e:
             log.exception(e)
@@ -1865,7 +1923,24 @@ async def chat_completion_files_handler(
             }
         )
 
-    return body, {'sources': sources}
+        # Partial outage: keep the successful sources but tell the user which
+        # share of the authorized knowledge sources could not be searched.
+        # Only aggregate counts are exposed — collection names stay internal.
+        if retrieval_report and retrieval_report.get('status') == RETRIEVAL_STATUS_PARTIAL:
+            await __event_emitter__(
+                {
+                    'type': 'status',
+                    'data': {
+                        'action': 'retrieval_partial',
+                        'description': retrieval_report.get('message'),
+                        'failed_count': retrieval_report.get('failed_collections', 0),
+                        'total_count': retrieval_report.get('total_collections', 0),
+                        'done': True,
+                    },
+                }
+            )
+
+    return body, {'sources': sources, 'retrieval_report': retrieval_report}
 
 
 async def convert_url_images_to_base64(form_data, user=None):
@@ -2961,13 +3036,23 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     log.exception(e)
 
     file_context_enabled = is_file_context_enabled(model, metadata)
+    retrieval_report = None
 
     if file_context_enabled:
         try:
             form_data, flags = await chat_completion_files_handler(request, form_data, extra_params, user)
             sources.extend(flags.get('sources', []))
+            retrieval_report = flags.get('retrieval_report')
         except Exception as e:
             log.exception(e)
+
+    # All authorized knowledge indexes failed and there is no evidence to
+    # ground an answer. Abort before the model is called so the failure is
+    # never presented as a sourced answer over an empty retrieval result.
+    await enforce_retrieval_failure_guard(retrieval_report, event_emitter)
+
+    if retrieval_report is not None:
+        metadata['retrieval_report'] = retrieval_report
 
     # Compaction summarizes the user's text without injected retrieval context.
     metadata['base_user_prompt'] = get_last_user_message(form_data['messages'])

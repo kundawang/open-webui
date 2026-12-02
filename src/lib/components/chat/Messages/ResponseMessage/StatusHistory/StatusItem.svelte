@@ -3,6 +3,7 @@
 	const i18n = getContext('i18n');
 	import WebSearchResults from '../WebSearchResults.svelte';
 	import Search from '$lib/components/icons/Search.svelte';
+	import ExclamationTriangle from '$lib/components/icons/ExclamationTriangle.svelte';
 	import { t } from 'i18next';
 
 	export let status = null;
@@ -99,6 +100,32 @@
 							</span>
 						</div>
 					{/each}
+				</div>
+			</div>
+		{:else if status?.action === 'retrieval_failed'}
+			<div class="flex items-center gap-2 w-full">
+				<ExclamationTriangle className="size-4 shrink-0 text-red-500" />
+				<div class="flex flex-col justify-center -space-y-0.5 min-w-0">
+					<div
+						class="text-red-600 dark:text-red-400 text-[0.90625rem] line-clamp-2 text-wrap font-medium"
+					>
+						{$i18n.t(
+							'Retrieval failed: all knowledge sources are currently unavailable.'
+						)}
+					</div>
+				</div>
+			</div>
+		{:else if status?.action === 'retrieval_partial'}
+			<div class="flex items-center gap-2 w-full">
+				<ExclamationTriangle className="size-4 shrink-0 text-amber-500" />
+				<div class="flex flex-col justify-center -space-y-0.5 min-w-0">
+					<div
+						class="text-amber-600 dark:text-amber-400 text-[0.90625rem] line-clamp-2 text-wrap"
+					>
+						{$i18n.t(
+							'Some knowledge sources were unavailable. Results are based only on the sources that could be searched.'
+						)}
+					</div>
 				</div>
 			</div>
 		{:else if status?.action === 'sources_retrieved' && status?.count !== undefined}

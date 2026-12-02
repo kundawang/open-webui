@@ -2826,7 +2826,7 @@ async def query_chat_files(
                 count = None
 
     try:
-        from open_webui.retrieval.utils import get_sources_from_items
+        from open_webui.retrieval.utils import RETRIEVAL_STATUS_PARTIAL, RetrievalFailureError, get_sources_from_items
 
         attached_ids = set()
         for item in __files__ or []:
@@ -2863,30 +2863,44 @@ async def query_chat_files(
             return JSONCodec.dumps({'error': 'Embedding function not configured'})
 
         user_model = UserModel(**__user__)
-        sources = await get_sources_from_items(
-            request=__request__,
-            items=file_items,
-            queries=[query],
-            embedding_function=(
-                lambda queries, prefix: (
-                    embedding_function(queries, prefix=prefix, user=user_model) if embedding_function else None
-                )
-            ),
-            k=count,
-            reranking_function=(
-                (lambda q, docs: __request__.app.state.RERANKING_FUNCTION(q, docs, user=user_model))
-                if getattr(__request__.app.state, 'RERANKING_FUNCTION', None)
-                else None
-            ),
-            k_reranker=rag_config.get('rag.top_k_reranker'),
-            r=rag_config.get('rag.relevance_threshold'),
-            hybrid_bm25_weight=rag_config.get('rag.hybrid_bm25_weight'),
-            hybrid_search=rag_config.get('rag.enable_hybrid_search'),
-            full_context=full_context,
-            user=user_model,
-        )
+        try:
+            sources, retrieval_report = await get_sources_from_items(
+                request=__request__,
+                items=file_items,
+                queries=[query],
+                embedding_function=(
+                    lambda queries, prefix: (
+                        embedding_function(queries, prefix=prefix, user=user_model) if embedding_function else None
+                    )
+                ),
+                k=count,
+                reranking_function=(
+                    (lambda q, docs: __request__.app.state.RERANKING_FUNCTION(q, docs, user=user_model))
+                    if getattr(__request__.app.state, 'RERANKING_FUNCTION', None)
+                    else None
+                ),
+                k_reranker=rag_config.get('rag.top_k_reranker'),
+                r=rag_config.get('rag.relevance_threshold'),
+                hybrid_bm25_weight=rag_config.get('rag.hybrid_bm25_weight'),
+                hybrid_search=rag_config.get('rag.enable_hybrid_search'),
+                full_context=full_context,
+                user=user_model,
+                return_retrieval_report=True,
+            )
+        except RetrievalFailureError as e:
+            log.error('query_chat_files: all collections failed: %s', e)
+            return JSONCodec.dumps({'error': str(e), 'retrieval_status': 'failed'})
 
         chunks = []
+        if retrieval_report and retrieval_report.get('status') == RETRIEVAL_STATUS_PARTIAL:
+            chunks.append(
+                {
+                    'error': retrieval_report.get('message'),
+                    'retrieval_status': 'partial',
+                    'failed_collections': retrieval_report.get('failed_collections', 0),
+                    'total_collections': retrieval_report.get('total_collections', 0),
+                }
+            )
         for source in sources or []:
             documents = source.get('document') or []
             metadatas = source.get('metadata') or []
@@ -3549,7 +3563,7 @@ async def query_knowledge_files(
         from open_webui.models.knowledge import Knowledges
         from open_webui.models.notes import Notes
         from open_webui.retrieval.external import retrieve_external_knowledge
-        from open_webui.retrieval.utils import query_collection
+        from open_webui.retrieval.utils import RetrievalFailureError, query_collection
 
         user_id = __user__.get('id')
         user_role = __user__.get('role', 'user')
@@ -3653,14 +3667,34 @@ async def query_knowledge_files(
 
         # Query vector collections if any
         if collection_names:
-            query_results = await query_collection(
-                __request__,
-                collection_names=collection_names,
-                queries=[query],
-                embedding_function=lambda queries, prefix: embedding_function(queries, prefix=prefix, user=user_model),
-                k=count,
-                user=user_model,
-            )
+            try:
+                query_results = await query_collection(
+                    __request__,
+                    collection_names=collection_names,
+                    queries=[query],
+                    embedding_function=lambda queries, prefix: embedding_function(
+                        queries, prefix=prefix, user=user_model
+                    ),
+                    k=count,
+                    user=user_model,
+                )
+            except RetrievalFailureError as e:
+                # Every authorized index failed: report a retrieval error
+                # instead of returning an empty chunk list that looks like
+                # "no matching documents". No collection names are exposed.
+                log.error('Knowledge query failed for all collections: %s', e)
+                return JSONCodec.dumps({'error': str(e), 'retrieval_status': 'failed'})
+
+            retrieval_report = (query_results or {}).get('retrieval')
+            if retrieval_report and retrieval_report.get('status') == 'partial':
+                chunks.append(
+                    {
+                        'error': retrieval_report.get('message'),
+                        'retrieval_status': 'partial',
+                        'failed_collections': retrieval_report.get('failed_collections', 0),
+                        'total_collections': retrieval_report.get('total_collections', 0),
+                    }
+                )
 
             if query_results and 'documents' in query_results:
                 documents = query_results.get('documents', [[]])[0]

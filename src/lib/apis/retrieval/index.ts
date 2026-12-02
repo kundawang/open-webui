@@ -517,11 +517,21 @@ export const queryCollection = async (
 		})
 	})
 		.then(async (res) => {
-			if (!res.ok) throw await res.json();
+			if (!res.ok) {
+				// A 503 means every authorized index failed — distinct from a
+				// 200 with empty documents, which means the query matched nothing.
+				// Preserve the structured detail (message + retrieval status) so
+				// callers can render an explicit retrieval failure.
+				const detail = await res.json().catch(() => null);
+				throw {
+					status: res.status,
+					...(detail ?? { detail: `Request failed with status ${res.status}` })
+				};
+			}
 			return res.json();
 		})
 		.catch((err) => {
-			error = err.detail;
+			error = err.detail ?? err;
 			return null;
 		});
 

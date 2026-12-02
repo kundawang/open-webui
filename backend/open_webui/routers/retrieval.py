@@ -70,6 +70,7 @@ from open_webui.models.users import UserModel
 from open_webui.retrieval.loaders.youtube import YoutubeLoader, YoutubeTranscriptError
 from open_webui.retrieval.utils import (
     TIKTOKEN_DISALLOWED_SPECIAL,
+    RetrievalFailureError,
     build_loader_from_config,
     filter_accessible_collections,
     get_content_from_url,
@@ -2916,7 +2917,7 @@ async def query_collection_handler(
 
     try:
         if config['rag.enable_hybrid_search'] and (form_data.hybrid is None or form_data.hybrid):
-            return await query_collection_with_hybrid_search(
+            result = await query_collection_with_hybrid_search(
                 collection_names=form_data.collection_names,
                 queries=[form_data.query],
                 embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
@@ -2942,7 +2943,7 @@ async def query_collection_handler(
                 ),
             )
         else:
-            return await query_collection(
+            result = await query_collection(
                 request,
                 collection_names=form_data.collection_names,
                 queries=[form_data.query],
@@ -2952,9 +2953,26 @@ async def query_collection_handler(
                 k=form_data.k if form_data.k else config['rag.top_k'],
                 user=user,
             )
+        return result
 
     except HTTPException:
         raise
+    except RetrievalFailureError as e:
+        # Every authorized collection/index is unavailable. Returning an empty
+        # result would look identical to "query matched no documents", so
+        # surface a distinct 503 with a generic message (no collection names).
+        log.error('Retrieval failed for all %d collection(s): %s', len(form_data.collection_names), e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                'message': str(e),
+                'retrieval': {
+                    'status': 'failed',
+                    'total_collections': len([n for n in form_data.collection_names if n]),
+                    'failed_collections': len([n for n in form_data.collection_names if n]),
+                },
+            },
+        )
     except Exception as e:
         log.exception(e)
         raise HTTPException(

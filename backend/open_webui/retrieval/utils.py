@@ -60,6 +60,87 @@ from open_webui.utils.misc import get_content_from_message, get_message_list, st
 log = logging.getLogger(__name__)
 
 
+# Status values carried in the ``retrieval`` block of query_collection results.
+# - success: every queried collection returned results (hits may still be empty)
+# - partial: at least one collection failed while others were queried successfully
+# - failed:  every collection queried failed (the index layer is unavailable)
+# - empty:   no query was issued (e.g. all queries were None/empty)
+RETRIEVAL_STATUS_SUCCESS = 'success'
+RETRIEVAL_STATUS_PARTIAL = 'partial'
+RETRIEVAL_STATUS_FAILED = 'failed'
+RETRIEVAL_STATUS_EMPTY = 'empty'
+
+RETRIEVAL_KEY = 'retrieval'
+
+# Generic, user-facing message. Collection names are internal identifiers that
+# may belong to knowledge bases the user is not allowed to know about, so they
+# must never be included in error messages or status payloads.
+RETRIEVAL_ALL_FAILED_MESSAGE = (
+    'Knowledge base retrieval failed: all selected knowledge sources are currently unavailable.'
+)
+RETRIEVAL_PARTIAL_FAILED_MESSAGE = (
+    'Some knowledge sources were unavailable while retrieving information. '
+    'The answer is based only on the sources that could be searched.'
+)
+
+
+class RetrievalFailureError(Exception):
+    """Raised when every authorized collection fails to answer a query.
+
+    This is distinct from an empty result set: a failed index must not be
+    treated as "no matching documents", and callers must not generate a
+    sourced answer as if retrieval had succeeded.
+    """
+
+
+def build_retrieval_report(
+    *,
+    total_collections: int,
+    failed_collections: int,
+    attempted: bool = True,
+) -> dict:
+    """Build the user-safe ``retrieval`` status block.
+
+    Contains only aggregate counts and a status enum/message — never
+    collection names or underlying exception details.
+    """
+    failed_collections = max(0, int(failed_collections))
+    total_collections = max(0, int(total_collections))
+
+    if not attempted or total_collections == 0:
+        status = RETRIEVAL_STATUS_EMPTY
+        message = None
+    elif failed_collections == 0:
+        status = RETRIEVAL_STATUS_SUCCESS
+        message = None
+    elif failed_collections >= total_collections:
+        status = RETRIEVAL_STATUS_FAILED
+        message = RETRIEVAL_ALL_FAILED_MESSAGE
+    else:
+        status = RETRIEVAL_STATUS_PARTIAL
+        message = RETRIEVAL_PARTIAL_FAILED_MESSAGE
+
+    return {
+        'status': status,
+        'total_collections': total_collections,
+        'failed_collections': failed_collections,
+        'available_collections': max(0, total_collections - failed_collections),
+        'message': message,
+    }
+
+
+def merge_retrieval_reports(reports: list[dict]) -> dict:
+    """Merge ``retrieval`` blocks produced by per-item retrieval calls."""
+    reports = [report for report in reports if isinstance(report, dict)]
+    if not reports:
+        return build_retrieval_report(total_collections=0, failed_collections=0, attempted=False)
+
+    total = sum(int(report.get('total_collections', 0)) for report in reports)
+    failed = sum(int(report.get('failed_collections', 0)) for report in reports)
+    attempted = any(report.get('status') != RETRIEVAL_STATUS_EMPTY for report in reports)
+    return build_retrieval_report(total_collections=total, failed_collections=failed, attempted=attempted)
+
+
 from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
@@ -628,7 +709,7 @@ def merge_get_results(get_results: list[dict]) -> dict:
     return result
 
 
-def merge_and_sort_query_results(query_results: list[dict], k: int) -> dict:
+def merge_and_sort_query_results(query_results: list[dict], k: int, retrieval_report: dict | None = None) -> dict:
     # Initialize lists to store combined data
     combined = dict()  # To store documents with unique document hashes
 
@@ -664,15 +745,25 @@ def merge_and_sort_query_results(query_results: list[dict], k: int) -> dict:
     sorted_distances, sorted_documents, sorted_metadatas = zip(*combined[:k]) if combined else ([], [], [])
 
     # Create and return the output dictionary
-    return {
+    merged = {
         'distances': [list(sorted_distances)],
         'documents': [list(sorted_documents)],
         'metadatas': [list(sorted_metadatas)],
     }
+    if retrieval_report is not None:
+        merged[RETRIEVAL_KEY] = retrieval_report
+    return merged
 
 
-def get_all_items_from_collections(collection_names: list[str]) -> dict:
+def get_all_items_from_collections(collection_names: list[str]) -> tuple[dict, set[str]]:
+    """Fetch every item from the given collections (full-context mode).
+
+    Returns the merged documents plus the set of collection names that
+    raised while being read, so callers can distinguish a healthy-but-empty
+    collection from an unavailable index.
+    """
     results = []
+    failed_collection_names: set[str] = set()
 
     for collection_name in collection_names:
         if collection_name:
@@ -682,10 +773,11 @@ def get_all_items_from_collections(collection_names: list[str]) -> dict:
                     results.append(result.model_dump())
             except Exception as e:
                 log.exception(f'Error when querying the collection: {e}')
+                failed_collection_names.add(collection_name)
         else:
             pass
 
-    return merge_get_results(results)
+    return merge_get_results(results), failed_collection_names
 
 
 async def query_collection(
@@ -723,12 +815,18 @@ async def query_collection(
                 hybrid_bm25_weight=config.get('rag.hybrid_bm25_weight'),
                 enable_enriched_texts=config.get('rag.enable_hybrid_search_enriched_texts'),
             )
+        except RetrievalFailureError:
+            # Every index failed — falling back would just repeat the same
+            # index failures and mask the outage as an empty result. Surface
+            # the explicit failure instead.
+            raise
         except Exception as e:
             log.debug('Hybrid search failed, falling back to vector search: %s', e)
 
     results = []
     last_error = None
     failed_collection_names = set()
+    successful_collection_names = set()
 
     def process_query_collection(collection_name, query_embedding):
         try:
@@ -747,9 +845,15 @@ async def query_collection(
     # Sanitize: filter out None/empty queries to prevent embedding crashes
     # (e.g. when get_last_user_message returns None)
     queries = [q for q in queries if q]
+    valid_collection_names = [name for name in dict.fromkeys(collection_names) if name]
     if not queries:
         log.warning('query_collection: all queries were None or empty, returning empty results')
-        return {'distances': [[]], 'documents': [[]], 'metadatas': [[]]}
+        report = build_retrieval_report(
+            total_collections=len(valid_collection_names),
+            failed_collections=0,
+            attempted=False,
+        )
+        return {'distances': [[]], 'documents': [[]], 'metadatas': [[]], RETRIEVAL_KEY: report}
 
     # Generate all query embeddings (in one call)
     query_embeddings = await embedding_function(queries, prefix=config['rag.embedding_query_prefix'])
@@ -759,7 +863,7 @@ async def query_collection(
         *[
             asyncio.to_thread(process_query_collection, collection_name, query_embedding)
             for query_embedding in query_embeddings
-            for collection_name in collection_names
+            for collection_name in valid_collection_names
         ]
     )
 
@@ -768,7 +872,11 @@ async def query_collection(
             last_error = err
             failed_collection_names.add(collection_name)
         elif result is not None:
+            successful_collection_names.add(collection_name)
             results.append(result)
+
+    # A collection counts as failed only if none of its queries succeeded.
+    failed_collection_names.difference_update(successful_collection_names)
 
     if failed_collection_names:
         log.error(
@@ -778,7 +886,17 @@ async def query_collection(
             exc_info=last_error,
         )
 
-    return merge_and_sort_query_results(results, k=k)
+    report = build_retrieval_report(
+        total_collections=len(valid_collection_names),
+        failed_collections=len(failed_collection_names),
+    )
+
+    if report['status'] == RETRIEVAL_STATUS_FAILED:
+        log.error('query_collection: all %s collection(s) failed; refusing to treat the outage as an empty result',
+                  len(valid_collection_names))
+        raise RetrievalFailureError(RETRIEVAL_ALL_FAILED_MESSAGE)
+
+    return merge_and_sort_query_results(results, k=k, retrieval_report=report)
 
 
 async def query_collection_with_hybrid_search(
@@ -795,6 +913,23 @@ async def query_collection_with_hybrid_search(
     results = []
     last_error = None
     failed_collection_names = set()
+    successful_collection_names = set()
+    valid_collection_names = [name for name in dict.fromkeys(collection_names) if name]
+
+    def _empty_result(report: dict) -> dict:
+        return {'distances': [[]], 'documents': [[]], 'metadatas': [[]], RETRIEVAL_KEY: report}
+
+    # Sanitize queries so an empty query never reaches the embedding model.
+    queries = [q for q in queries if q]
+    if not queries:
+        log.warning('query_collection_with_hybrid_search: all queries were None or empty, returning empty results')
+        return _empty_result(
+            build_retrieval_report(
+                total_collections=len(valid_collection_names),
+                failed_collections=0,
+                attempted=False,
+            )
+        )
 
     if not enable_enriched_texts:
 
@@ -812,15 +947,54 @@ async def query_collection_with_hybrid_search(
             return result
 
         native_task_results = await asyncio.gather(
-            *[process_native_query(collection_name, query) for collection_name in collection_names for query in queries]
+            *[
+                process_native_query(collection_name, query)
+                for collection_name in valid_collection_names
+                for query in queries
+            ]
         )
+
+        # Per collection: native hybrid returns None when the index query
+        # failed (the helper swallows the exception and signals via None).
+        # A collection is healthy if at least one of its queries answered.
+        native_by_collection: dict[str, list] = {name: [] for name in valid_collection_names}
+        idx = 0
+        for collection_name in valid_collection_names:
+            for _query in queries:
+                native_by_collection[collection_name].append(native_task_results[idx])
+                idx += 1
+
         if native_task_results and all(result is not None for result in native_task_results):
-            return merge_and_sort_query_results(native_task_results, k=k)
+            report = build_retrieval_report(
+                total_collections=len(valid_collection_names),
+                failed_collections=0,
+            )
+            return merge_and_sort_query_results(native_task_results, k=k, retrieval_report=report)
+
+        for collection_name, collection_results_native in native_by_collection.items():
+            if any(result is not None for result in collection_results_native):
+                successful_collection_names.add(collection_name)
+                results.extend(result for result in collection_results_native if result is not None)
+            else:
+                failed_collection_names.add(collection_name)
+
+        # Only fall through to the legacy hybrid path for collections whose
+        # native queries did not answer; healthy collections are kept as-is.
+        legacy_candidate_names = [name for name in valid_collection_names if name in failed_collection_names]
+        if not legacy_candidate_names:
+            report = build_retrieval_report(
+                total_collections=len(valid_collection_names),
+                failed_collections=0,
+            )
+            return merge_and_sort_query_results(results, k=k, retrieval_report=report)
+        legacy_collection_names = legacy_candidate_names
+    else:
+        legacy_collection_names = valid_collection_names
 
     # Fetch collections concurrently once, then reuse the results across queries and documents.
     log.debug(
         'query_collection_with_hybrid_search: prefetching %d collections',
-        len(collection_names),
+        len(legacy_collection_names),
     )
 
     async def _fetch_collection(name: str):
@@ -828,12 +1002,15 @@ async def query_collection_with_hybrid_search(
             return name, await ASYNC_VECTOR_DB_CLIENT.get(collection_name=name)
         except Exception as e:
             log.exception(f'Failed to fetch collection {name}: {e}')
-            failed_collection_names.add(name)
             return name, None
 
-    collection_results = dict(await asyncio.gather(*(_fetch_collection(name) for name in collection_names)))
+    collection_results = dict(await asyncio.gather(*(_fetch_collection(name) for name in legacy_collection_names)))
 
-    log.info('Starting hybrid search for %s queries in %s collections...', len(queries), len(collection_names))
+    log.info(
+        'Starting legacy hybrid search for %s queries in %s collections...',
+        len(queries),
+        len(legacy_collection_names),
+    )
 
     async def process_query(collection_name, query):
         try:
@@ -858,20 +1035,37 @@ async def query_collection_with_hybrid_search(
     # Avoid running any tasks for collections that failed to fetch data (have assigned None)
     tasks = [
         (collection_name, query)
-        for collection_name in collection_names
+        for collection_name in legacy_collection_names
         if collection_results[collection_name] is not None
         for query in queries
     ]
 
+    # Collections whose data could not be fetched have definitively failed on this path.
+    fetch_failed_names = {
+        collection_name for collection_name in legacy_collection_names if collection_results[collection_name] is None
+    }
+
     # Run all queries in parallel using asyncio.gather
     task_results = await asyncio.gather(*[process_query(collection_name, query) for collection_name, query in tasks])
 
+    legacy_failed_names = set(fetch_failed_names)
+    legacy_success_names = set()
     for result, err, collection_name in task_results:
         if err is not None:
             last_error = err
-            failed_collection_names.add(collection_name)
+            legacy_failed_names.add(collection_name)
         elif result is not None:
+            legacy_success_names.add(collection_name)
             results.append(result)
+
+    # On the legacy path a collection only counts as failed if neither fetch
+    # nor any of its hybrid queries succeeded.
+    legacy_failed_names.difference_update(legacy_success_names)
+
+    # Merge failure bookkeeping with the native-path results above.
+    failed_collection_names = {name for name in failed_collection_names if name not in legacy_success_names}
+    failed_collection_names.update(legacy_failed_names)
+    successful_collection_names.update(legacy_success_names)
 
     if failed_collection_names:
         log.error(
@@ -881,10 +1075,18 @@ async def query_collection_with_hybrid_search(
             exc_info=last_error,
         )
 
-    if failed_collection_names and not results:
-        raise Exception('Hybrid search failed for all collections. Using Non-hybrid search as fallback.')
+    report = build_retrieval_report(
+        total_collections=len(valid_collection_names),
+        failed_collections=len(failed_collection_names),
+    )
 
-    return merge_and_sort_query_results(results, k=k)
+    if report['status'] == RETRIEVAL_STATUS_FAILED:
+        # Every collection failed on both native and legacy hybrid paths.
+        # Raise a typed error so callers distinguish index outage from
+        # "no matching documents" instead of falling back silently.
+        raise RetrievalFailureError(RETRIEVAL_ALL_FAILED_MESSAGE)
+
+    return merge_and_sort_query_results(results, k=k, retrieval_report=report)
 
 
 def generate_openai_batch_embeddings(
@@ -1405,6 +1607,7 @@ async def get_sources_from_items(
     hybrid_search,
     full_context=False,
     user: UserModel | None = None,
+    return_retrieval_report: bool = False,
 ):
     log.debug('items: %s %s %s %s %s', items, queries, embedding_function, reranking_function, full_context)
 
@@ -1417,6 +1620,8 @@ async def get_sources_from_items(
     bypass_embedding_and_retrieval = context_config.get('rag.bypass_embedding_and_retrieval')
     extracted_collections = []
     query_results = []
+    retrieval_reports = []
+    retrieval_failure_error: RetrievalFailureError | None = None
     folder_items = set()
     expanded_folders = set()
 
@@ -1703,11 +1908,20 @@ async def get_sources_from_items(
                     log.debug('access denied for all collections in item %s', item)
                     continue
 
+            item_collection_names = list(collection_names)
             try:
                 if full_context:
                     # Sync helper makes blocking VECTOR_DB_CLIENT calls;
                     # offload so the async caller's event loop stays free.
-                    query_result = await asyncio.to_thread(get_all_items_from_collections, collection_names)
+                    query_result, full_context_failures = await asyncio.to_thread(
+                        get_all_items_from_collections, collection_names
+                    )
+                    retrieval_reports.append(
+                        build_retrieval_report(
+                            total_collections=len(item_collection_names),
+                            failed_collections=len(full_context_failures),
+                        )
+                    )
                 else:
                     query_result = await query_collection(
                         request,
@@ -1717,8 +1931,33 @@ async def get_sources_from_items(
                         k=k,
                         user=user,
                     )
+                    report = (query_result or {}).get(RETRIEVAL_KEY)
+                    if report is not None:
+                        retrieval_reports.append(report)
+            except RetrievalFailureError as e:
+                # Every authorized collection for this item failed.
+                # Record it and continue processing other items; the
+                # aggregated report decides the final outcome below.
+                retrieval_failure_error = e
+                retrieval_reports.append(
+                    build_retrieval_report(
+                        total_collections=len(item_collection_names),
+                        failed_collections=len(item_collection_names),
+                    )
+                )
+                log.error(
+                    'get_sources_from_items: all collections failed for item %s: %s',
+                    item.get('id') or item.get('type'),
+                    e,
+                )
             except Exception as e:
                 log.exception(e)
+                retrieval_reports.append(
+                    build_retrieval_report(
+                        total_collections=len(item_collection_names),
+                        failed_collections=len(item_collection_names),
+                    )
+                )
 
             extracted_collections.extend(collection_names)
 
@@ -1763,6 +2002,24 @@ async def get_sources_from_items(
                     if metadata.get('source') == metadata.get('name'):
                         metadata['source'] = file_name
                     metadata['name'] = file_name
+
+    retrieval_report = merge_retrieval_reports(retrieval_reports)
+
+    # All vector-backed knowledge sources were attempted and every one failed.
+    # Do not return an empty source list as if nothing matched — surface an
+    # explicit retrieval failure so callers avoid generating sourced answers
+    # on top of empty evidence. This covers both the raised-exception path
+    # (vector/hybrid search) and the error-swallowing full-context path.
+    if retrieval_report.get('status') == RETRIEVAL_STATUS_FAILED and not sources and retrieval_reports:
+        failure_error = retrieval_failure_error or RetrievalFailureError(
+            retrieval_report.get('message') or RETRIEVAL_ALL_FAILED_MESSAGE
+        )
+        if return_retrieval_report:
+            return sources, retrieval_report
+        raise failure_error
+
+    if return_retrieval_report:
+        return sources, retrieval_report
     return sources
 
 
