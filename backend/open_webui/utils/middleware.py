@@ -170,6 +170,7 @@ from open_webui.utils.machines import (
     upload_files_to_machine,
 )
 from open_webui.utils.tool_approval import complete_tool_call, pending_tool_calls
+from open_webui.utils.tool_result_bounds import bound_tool_result, unwrap_bounded_envelope
 from open_webui.utils.tool_permissions import (
     ToolApprovalRequired,
     get_tool_permissions_auto_config,
@@ -468,6 +469,9 @@ def get_citation_source_from_tool_result(
             tool_result = JSONCodec.loads(tool_result)
         except (JSONCodec.JSONDecodeError, TypeError):
             pass  # keep tool_result as-is (e.g. fetch_url returns plain text)
+        # Restore the native shape when the result was length-limited into a
+        # bounded envelope; non-envelope values are returned unchanged.
+        tool_result = unwrap_bounded_envelope(tool_result)
         if isinstance(tool_result, dict) and 'error' in tool_result:
             return []
 
@@ -964,9 +968,6 @@ async def process_tool_result(
 
     tool_result = extract_base64_images(tool_result, tool_result_files)
 
-    if isinstance(tool_result, list):
-        tool_result = {'results': tool_result}
-
     if isinstance(tool_result, dict) or isinstance(tool_result, list):
         tool_result = json.dumps(tool_result, separators=(',', ':'), ensure_ascii=False)
 
@@ -983,14 +984,31 @@ async def process_tool_result(
             tool_result = str(tool_result)
 
     max_chars = await Config.get('tools.output_max_chars')
+    is_truncated = False
     if max_chars and tool_result and len(tool_result) > max_chars:
-        note = f'Truncated: {len(tool_result)} characters, limit {max_chars}'
         # Machine tools read the saved file, so saving their results would only copy it again.
+        full_result_ref = None
         if tool_type != 'terminal':
             path = await save_tool_result_to_machine(request, user, metadata, tool_result)
             if path:
-                note += f', full result saved to {path} on the machine'
-        tool_result = f'{tool_result[:max_chars]}\n\n[{note}]'
+                full_result_ref = f'{path} on the machine'
+        # Structured JSON is truncated at entry boundaries so the output stays
+        # valid JSON with explicit truncation metadata; plain text keeps the
+        # historical head slice. When no machine storage is available the note
+        # still states the truncation explicitly instead of looking complete.
+        tool_result = bound_tool_result(tool_result, max_chars, full_result_ref)
+        is_truncated = True
+
+    # Preserve the historical list shape ({'results': [...]}) for results that
+    # were not truncated. Truncated lists already carry their own bounded
+    # envelope with truncation metadata, which wrapping would hide.
+    if not is_truncated:
+        try:
+            parsed = json.loads(tool_result) if tool_result else None
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, list):
+            tool_result = json.dumps({'results': parsed}, separators=(',', ':'), ensure_ascii=False)
 
     return tool_result, tool_result_files, tool_result_embeds
 
