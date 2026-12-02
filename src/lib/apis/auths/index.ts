@@ -82,6 +82,36 @@ export const updateAdminConfig = async (token: string, body: object) => {
 	return res;
 };
 
+let renewalInFlight: Promise<{ token: string; expires_at: number }> | null = null;
+
+/**
+ * Exchange the still-valid access token for a fresh one. The server refuses
+ * expired/revoked tokens, so a 401 means the session must be re-established via
+ * a full sign-in — callers never retry silently. Concurrent callers share one
+ * in-flight request (single-flight).
+ */
+export const renewSession = async (token: string) => {
+	if (renewalInFlight) return renewalInFlight;
+
+	renewalInFlight = fetch(`${WEBUI_API_BASE_URL}/auths/renew`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			Authorization: `Bearer ${token}`
+		},
+		credentials: 'include'
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.finally(() => {
+			renewalInFlight = null;
+		});
+
+	return renewalInFlight;
+};
+
 export const getSessionUser = async (token: string) => {
 	let error = null;
 

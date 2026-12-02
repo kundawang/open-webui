@@ -11,7 +11,7 @@ from ssl import CERT_NONE, CERT_REQUIRED, PROTOCOL_TLS
 
 import jwt
 from aiohttp import ClientSession, encode_basic_auth
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response
 from ldap3 import NONE, Connection, Server, Tls
 from ldap3.utils.conv import escape_filter_chars
@@ -124,6 +124,8 @@ ADMIN_CONFIG_KEYS = {
     'DEFAULT_INTERFACE_SETTINGS': 'ui.default_interface_settings',
     'I18N': 'ui.i18n',
     'JWT_EXPIRES_IN': 'auth.jwt_expiry',
+    'SESSION_IDLE_TIMEOUT': 'auth.session_idle_timeout',
+    'SESSION_ABSOLUTE_TIMEOUT': 'auth.session_absolute_timeout',
     'ENABLE_COMMUNITY_SHARING': 'ui.enable_community_sharing',
     'ENABLE_MESSAGE_RATING': 'ui.enable_message_rating',
     'ENABLE_FOLDERS': 'folders.enable',
@@ -248,6 +250,94 @@ async def get_session_user(
     }
 
     return response_data
+
+
+# Token Renewal
+
+
+@router.post('/renew')
+async def renew_session(
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    user=Depends(get_human_user),
+):
+    """Issue a replacement access token for an active browser session.
+
+    Renewal is possible only while the presented token itself still validates:
+    get_human_user rejects expired/revoked tokens before this handler runs, so an
+    expired token can never be silently refreshed. Activity slides the idle
+    deadline; the first-authentication timestamp (auth_time) is preserved and
+    continues to bound the absolute maximum lifetime.
+    """
+    from open_webui.models.auth_sessions import AuthSessions
+    from open_webui.utils.auth import create_token, slide_web_session_idle
+    from open_webui.utils.session_clock import now_int
+    from open_webui.utils.session_policy import get_web_session_policy
+
+    claims = request.state.claims
+    policy = await get_web_session_policy()
+
+    if not policy.enabled or claims.get('sid_kind') != 'web' or not claims.get('sid'):
+        # Legacy single-JWT sessions: the token itself is the only credential,
+        # nothing server-side to renew against — refuse rather than mint silently.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='Session renewal is not available. Please sign in again.',
+        )
+
+    session = await AuthSessions.get(claims['sid'])
+    current = now_int()
+    if (
+        not session
+        or session.user_id != user.id
+        or session.refresh_token_id is None
+        or session.expires_at <= current
+        or (session.absolute_expires_at is not None and session.absolute_expires_at <= current)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.INVALID_TOKEN,
+        )
+
+    # Preserve the original first-authentication time; renewal is not a re-login.
+    auth_time = claims.get('auth_time') or current
+    access_lifetime = policy.access_token_lifetime(auth_time, parse_duration(await Config.get('auth.jwt_expiry')))
+    new_expires_at = current + int(access_lifetime.total_seconds())
+    new_token = create_token(
+        {
+            'id': user.id,
+            'sid': session.id,
+            'sid_kind': 'web',
+            'typ': 'session',
+            'auth_method': claims.get('auth_method', 'password'),
+            'auth_time': auth_time,
+            'session_stamp': claims.get('session_stamp'),
+            'mfa_verified': claims.get('mfa_verified', False),
+        },
+        expires_delta=access_lifetime,
+    )
+
+    # The authenticated renewal request itself counts as activity.
+    await slide_web_session_idle(claims, background_tasks)
+
+    if request.cookies.get('token'):
+        response.set_cookie(
+            key='token',
+            value=new_token,
+            expires=datetime.datetime.fromtimestamp(new_expires_at, datetime.UTC),
+            httponly=True,
+            samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
+            secure=WEBUI_AUTH_COOKIE_SECURE,
+            max_age=int(access_lifetime.total_seconds()),
+        )
+    response.headers['Cache-Control'] = 'no-store'
+    return {
+        'token': new_token,
+        'token_type': 'Bearer',
+        'expires_at': new_expires_at,
+        'id': user.id,
+    }
 
 
 # Update Profile
@@ -1181,6 +1271,8 @@ class AdminConfig(MfaConfigForm):
     DEFAULT_INTERFACE_SETTINGS: dict | None = None
     I18N: dict[str, dict[str, StrictStr]] | None = None
     JWT_EXPIRES_IN: str
+    SESSION_IDLE_TIMEOUT: str = ''
+    SESSION_ABSOLUTE_TIMEOUT: str = ''
     ENABLE_COMMUNITY_SHARING: bool
     ENABLE_MESSAGE_RATING: bool
     ENABLE_FOLDERS: bool
@@ -1286,6 +1378,27 @@ async def update_admin_config(request: Request, form_data: AdminConfig, user=Dep
     # Check if the input string matches the pattern
     if not re.match(pattern, form_data.JWT_EXPIRES_IN):
         updates.pop('auth.jwt_expiry', None)
+
+    # Empty / 0 / -1 disables a session limit; anything else must parse and the
+    # absolute ceiling may not be shorter than the idle timeout.
+    for field in ('SESSION_IDLE_TIMEOUT', 'SESSION_ABSOLUTE_TIMEOUT'):
+        value = (getattr(form_data, field) or '').strip()
+        key = ADMIN_CONFIG_KEYS[field]
+        if not value or value in {'0', '-1'}:
+            updates[key] = ''
+        elif not re.match(pattern, value):
+            raise HTTPException(400, detail=f'Invalid duration for {field}. Use a value like 30m, 8h or 7d.')
+
+    try:
+        idle = parse_duration((form_data.SESSION_IDLE_TIMEOUT or '').strip() or '0')
+        absolute = parse_duration((form_data.SESSION_ABSOLUTE_TIMEOUT or '').strip() or '0')
+    except ValueError:
+        raise HTTPException(400, detail='Invalid session timeout duration.') from None
+    if idle is not None and absolute is not None and absolute < idle:
+        raise HTTPException(
+            400,
+            detail='SESSION_ABSOLUTE_TIMEOUT must be at least SESSION_IDLE_TIMEOUT.',
+        )
 
     changed = await update_mfa_config(request, updates)
     return {**(await get_config_values(ADMIN_CONFIG_KEYS)), 'sessions_revoked': changed}

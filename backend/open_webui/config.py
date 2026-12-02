@@ -2584,6 +2584,13 @@ API_KEYS_ALLOWED_ENDPOINTS = os.getenv('API_KEYS_ALLOWED_ENDPOINTS', os.getenv('
 JWT_EXPIRES_IN = os.getenv('JWT_EXPIRES_IN', '4w')
 SESSION_EXPIRES_IN = os.getenv('SESSION_EXPIRES_IN', '90d')
 
+# Browser session idle timeout and absolute maximum lifetime. Empty/unset keeps
+# the historical single-JWT behavior (no idle or absolute cap beyond jwt_expiry).
+# Example: 30m idle, 8h absolute — activity slides the idle deadline but the
+# session always ends 8h after first authentication.
+SESSION_IDLE_TIMEOUT = os.getenv('SESSION_IDLE_TIMEOUT', '')
+SESSION_ABSOLUTE_TIMEOUT = os.getenv('SESSION_ABSOLUTE_TIMEOUT', '')
+
 if JWT_EXPIRES_IN == '-1':
     log.warning(
         "⚠️  SECURITY WARNING: JWT_EXPIRES_IN is set to '-1'\n"
@@ -3350,6 +3357,8 @@ DEFAULT_CONFIG = {
     'auth.api_key.allowed_endpoints': API_KEYS_ALLOWED_ENDPOINTS,
     'auth.jwt_expiry': JWT_EXPIRES_IN,
     'auth.session_expiry': SESSION_EXPIRES_IN,
+    'auth.session_idle_timeout': SESSION_IDLE_TIMEOUT,
+    'auth.session_absolute_timeout': SESSION_ABSOLUTE_TIMEOUT,
     'auth.mfa.enable': ENABLE_MFA,
     'auth.mfa.allow_oauth_bypass': MFA_ALLOW_OAUTH_BYPASS,
     'auth.mfa.allow_trusted_header_bypass': MFA_ALLOW_TRUSTED_HEADER_BYPASS,

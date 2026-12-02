@@ -223,14 +223,16 @@ async def verify_password(plain_password: str, hashed_password: str) -> bool:
 # Let this token open only the doors it should,
 # and have the good manners to expire before overstaying its welcome.
 def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> str:
+    from open_webui.utils.session_clock import now
+
     payload = data.copy()
 
     if expires_delta:
-        expire = datetime.now(UTC) + expires_delta
+        expire = datetime.fromtimestamp(now(), UTC) + expires_delta
         payload.update({'exp': expire})
 
     jti = str(uuid.uuid4())
-    payload.update({'jti': jti, 'iat': datetime.now(UTC)})
+    payload.update({'jti': jti, 'iat': datetime.fromtimestamp(now(), UTC)})
 
     encoded_jwt = jwt.encode(payload, SESSION_SECRET, algorithm=ALGORITHM)
     return encoded_jwt
@@ -238,7 +240,21 @@ def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> st
 
 def decode_token(token: str) -> dict | None:
     try:
-        decoded = jwt.decode(token, SESSION_SECRET, algorithms=[ALGORITHM])
+        # Time claims are validated against the controllable session clock so
+        # boundary behavior is testable; signature/audience checks stay in PyJWT.
+        decoded = jwt.decode(
+            token,
+            SESSION_SECRET,
+            algorithms=[ALGORITHM],
+            options={'verify_exp': False, 'verify_iat': False},
+        )
+        from open_webui.utils.session_clock import now
+
+        current = int(now())
+        if 'exp' in decoded and current > int(decoded['exp']):
+            return None
+        if 'iat' in decoded and current < int(decoded['iat']):
+            return None
         return decoded
     except Exception:
         return None
@@ -281,14 +297,17 @@ async def is_valid_token(decoded, redis=None) -> bool:
         return False
     if decoded.get('sid'):
         from open_webui.models.auth_sessions import AuthSessions
-        import time
+        from open_webui.utils.session_clock import now_int
 
         session = await AuthSessions.get(decoded['sid'])
+        current = now_int()
         if (
             not session
             or session.user_id != decoded.get('id')
             or session.refresh_token_id is None
-            or session.expires_at <= int(time.time())
+            or session.expires_at <= current
+            # Absolute maximum lifetime: activity never moves this ceiling.
+            or (session.absolute_expires_at is not None and session.absolute_expires_at <= current)
         ):
             return False
     if token_type == 'session':
@@ -329,6 +348,41 @@ async def is_valid_token(decoded, redis=None) -> bool:
         revocation_log.warning('Revocation check failed; accepting token: %s', e)
 
     return True
+
+
+async def slide_web_session_idle(decoded: dict, background_tasks: BackgroundTasks | None = None) -> None:
+    """Push a browser session's idle deadline forward after successful activity.
+
+    Failures must never block the authenticated request itself; they are logged
+    and swallowed. The absolute ceiling is enforced inside the SQL update, so
+    activity cannot extend the first-authentication limit.
+    """
+    sid = decoded.get('sid')
+    user_id = decoded.get('id')
+    if not sid or not user_id or decoded.get('typ', 'session') != 'session':
+        return
+    if decoded.get('sid_kind') != 'web':
+        # Native-client sessions manage their own sliding expiry at refresh time.
+        return
+
+    async def _slide():
+        try:
+            from open_webui.models.auth_sessions import AuthSessions
+            from open_webui.utils.session_clock import now_int
+            from open_webui.utils.session_policy import get_web_session_policy
+
+            policy = await get_web_session_policy()
+            if policy.idle is None:
+                return
+            new_idle_deadline = now_int() + int(policy.idle.total_seconds())
+            await AuthSessions.slide_idle(sid, user_id, new_idle_deadline)
+        except Exception as error:
+            log.warning('Failed to extend idle session %s: %s', sid, error)
+
+    if background_tasks is not None:
+        background_tasks.add_task(_slide)
+    else:
+        await _slide()
 
 
 async def invalidate_token(request, token):
@@ -373,6 +427,16 @@ async def revoke_user_tokens(request, user_id: str):
     async with get_async_db() as db:
         await Auths.revoke_sessions_by_user_id(user_id, db=db)
         await db.commit()
+
+    # Drop renewable browser session rows so they cannot be replayed
+    # after a password change or back-channel logout.
+    try:
+        from open_webui.models.auth_sessions import AuthSessions
+
+        await AuthSessions.revoke_web_sessions_by_user_id(user_id)
+    except Exception as error:
+        log.warning('Failed to remove web sessions for %s: %s', user_id, error)
+
     await disconnect_user_sessions(user_id)
 
 
@@ -453,6 +517,9 @@ async def get_current_user(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail='Invalid token',
                 )
+
+            # Activity slides the idle deadline (never the absolute ceiling).
+            await slide_web_session_idle(data, background_tasks)
 
             user = await Users.get_user_by_id(data['id'])
             if user is None:
@@ -710,12 +777,13 @@ async def create_session_response(
     auth_time=None,
 ):
     """Issue a completed human session using the credential snapshot that authorized it."""
-    import time
-
     from open_webui.env import WEBUI_AUTH_COOKIE_SAME_SITE, WEBUI_AUTH_COOKIE_SECURE
     from open_webui.events import EVENTS, publish_event
+    from open_webui.models.auth_sessions import AuthSessions
     from open_webui.utils.access_control import get_permissions
     from open_webui.utils.mfa import get_auth, get_mfa_config, is_mfa_required
+    from open_webui.utils.session_clock import now_int
+    from open_webui.utils.session_policy import get_web_session_policy
 
     current = await get_auth(user.id)
     if current.session_stamp != auth.session_stamp:
@@ -724,19 +792,36 @@ async def create_session_response(
         raise HTTPException(401, 'Authenticator verification is required.')
     # Scope-backed, so outer middleware (audit) can reuse the resolved user
     request.state.user = user
-    expires_delta = parse_duration(await Config.get('auth.jwt_expiry'))
-    expires_at = int(time.time()) + int(expires_delta.total_seconds()) if expires_delta else None
-    token = create_token(
-        {
-            'id': user.id,
-            'typ': 'session',
-            'auth_method': source,
-            'auth_time': auth_time or int(time.time()),
-            'session_stamp': auth.session_stamp,
-            'mfa_verified': mfa_verified,
-        },
-        expires_delta=expires_delta,
-    )
+
+    auth_time = auth_time or now_int()
+    jwt_expiry = parse_duration(await Config.get('auth.jwt_expiry'))
+    policy = await get_web_session_policy()
+
+    session_row = None
+    if policy.enabled:
+        idle_deadline, absolute_deadline, row_expires_at = policy.deadlines(auth_time)
+        session_row = await AuthSessions.create(
+            user_id=user.id,
+            data={'name': 'web', 'login_source': source},
+            expires_at=row_expires_at,
+            absolute_expires_at=absolute_deadline,
+            refresh_token_id=str(uuid.uuid4()),
+        )
+
+    access_lifetime = policy.access_token_lifetime(auth_time, jwt_expiry) if policy.enabled else jwt_expiry
+    expires_at = now_int() + int(access_lifetime.total_seconds()) if access_lifetime else None
+    token_claims = {
+        'id': user.id,
+        'typ': 'session',
+        'auth_method': source,
+        'auth_time': auth_time,
+        'session_stamp': auth.session_stamp,
+        'mfa_verified': mfa_verified,
+    }
+    if session_row is not None:
+        token_claims['sid'] = session_row.id
+        token_claims['sid_kind'] = 'web'
+    token = create_token(token_claims, expires_delta=access_lifetime)
     if set_cookie and response is not None:
         response.set_cookie(
             'token',
@@ -744,7 +829,7 @@ async def create_session_response(
             httponly=True,
             secure=WEBUI_AUTH_COOKIE_SECURE,
             samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
-            max_age=int(expires_delta.total_seconds()) if expires_delta else None,
+            max_age=int(access_lifetime.total_seconds()) if access_lifetime else None,
         )
     await publish_event(
         request,

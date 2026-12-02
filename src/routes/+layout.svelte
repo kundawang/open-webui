@@ -58,7 +58,7 @@
 	import 'tippy.js/dist/tippy.css';
 
 	import { getBackendConfig, getModels, getVersion } from '$lib/apis';
-	import { getSessionUser, updateUserTimezone, userSignOut } from '$lib/apis/auths';
+	import { getSessionUser, renewSession, updateUserTimezone, userSignOut } from '$lib/apis/auths';
 	import { getAllTags } from '$lib/apis/chats';
 	import { isTemporaryChatId } from '$lib/utils/chatId';
 	import {
@@ -818,6 +818,27 @@
 			.catch(() => false);
 	};
 
+	const renewWebSession = async (): Promise<boolean> => {
+		// The server only renews while the presented token is still valid; a 401
+		// here means the idle or absolute deadline has been reached and a full
+		// sign-in is required — the failure is never retried silently.
+		try {
+			const renewed = await renewSession(localStorage.token);
+			localStorage.token = renewed.token;
+			if ($user) {
+				user.set({ ...$user, token: renewed.token, expires_at: renewed.expires_at });
+			}
+			// Re-join the socket with the rotated token.
+			if ($socket?.connected) {
+				$socket.emit('user-join', { auth: { token: renewed.token } });
+			}
+			return true;
+		} catch (err) {
+			console.error('Session renewal failed:', err);
+			return false;
+		}
+	};
+
 	const checkTokenExpiry = async () => {
 		const exp = $user?.expires_at; // token expiry time in unix timestamp
 		const now = Math.floor(Date.now() / 1000); // current time in unix timestamp
@@ -834,6 +855,8 @@
 				} catch {
 					return;
 				}
+			} else if (await renewWebSession()) {
+				return;
 			}
 			clearExpiredSession();
 		}

@@ -2340,13 +2340,20 @@ class OAuthManager(OAuthSessionRefresher):
                 )
                 response.headers['location'] = f'{redirect_url}?mfa=1'
         else:
+            # Follow the issued token's real exp: with idle/absolute policy the
+            # token may be shorter than the configured JWT lifetime.
+            from open_webui.utils.session_clock import now_int
+
+            token_max_age = (
+                int(result['expires_at'] - now_int()) if result.get('expires_at') else cookie_max_age
+            )
             response.set_cookie(
                 'token',
                 result['token'],
                 httponly=False,
                 samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
                 secure=WEBUI_AUTH_COOKIE_SECURE,
-                **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
+                **({'max_age': token_max_age} if token_max_age is not None else {}),
             )
             if session:
                 response.set_cookie(
@@ -2355,7 +2362,7 @@ class OAuthManager(OAuthSessionRefresher):
                     httponly=True,
                     samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
                     secure=WEBUI_AUTH_COOKIE_SECURE,
-                    **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
+                    **({'max_age': token_max_age} if token_max_age is not None else {}),
                 )
             if ENABLE_OAUTH_ID_TOKEN_COOKIE and token.get('id_token'):
                 response.set_cookie(
@@ -2364,7 +2371,7 @@ class OAuthManager(OAuthSessionRefresher):
                     httponly=True,
                     samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
                     secure=WEBUI_AUTH_COOKIE_SECURE,
-                    **({'max_age': cookie_max_age} if cookie_max_age is not None else {}),
+                    **({'max_age': token_max_age} if token_max_age is not None else {}),
                 )
 
         return response

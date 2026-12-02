@@ -66,6 +66,8 @@
 		),
 		API_KEYS_ALLOWED_ENDPOINTS: $i18n.t('settings.admin.authentication.allowedEndpoints.label'),
 		JWT_EXPIRES_IN: $i18n.t('settings.admin.authentication.jwtExpiration.label'),
+		SESSION_IDLE_TIMEOUT: $i18n.t('settings.admin.authentication.sessionIdleTimeout.label'),
+		SESSION_ABSOLUTE_TIMEOUT: $i18n.t('settings.admin.authentication.sessionAbsoluteTimeout.label'),
 		ENABLE_MFA: $i18n.t('Require an authenticator for all users'),
 		MFA_ALLOW_OAUTH_BYPASS: $i18n.t('Allow OAuth sign-in without an authenticator'),
 		MFA_ALLOW_TRUSTED_HEADER_BYPASS: $i18n.t(
@@ -357,6 +359,34 @@
 							{$i18n.t('No expiration can pose security risks.')}
 						</a>
 					{/if}
+				</AdminSettingField>
+
+				<AdminSettingField
+					label={$i18n.t('settings.admin.authentication.sessionIdleTimeout.label')}
+					description={$i18n.t('settings.admin.authentication.sessionIdleTimeout.description')}
+					forId="session-idle-timeout"
+				>
+					<input
+						id="session-idle-timeout"
+						class={inputClass}
+						type="text"
+						placeholder={`e.g.) "30m". Empty disables the limit.`}
+						bind:value={adminConfig.SESSION_IDLE_TIMEOUT}
+					/>
+				</AdminSettingField>
+
+				<AdminSettingField
+					label={$i18n.t('settings.admin.authentication.sessionAbsoluteTimeout.label')}
+					description={$i18n.t('settings.admin.authentication.sessionAbsoluteTimeout.description')}
+					forId="session-absolute-timeout"
+				>
+					<input
+						id="session-absolute-timeout"
+						class={inputClass}
+						type="text"
+						placeholder={`e.g.) "8h". Empty disables the limit.`}
+						bind:value={adminConfig.SESSION_ABSOLUTE_TIMEOUT}
+					/>
 				</AdminSettingField>
 			</AdminSettingSection>
 
