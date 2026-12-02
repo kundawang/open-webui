@@ -871,6 +871,16 @@ app.include_router(machines.router, prefix='/api/v1/machines', tags=['machines']
 app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
 app.include_router(calendar.router, prefix='/api/v1/calendars', tags=['calendars'])
 
+# Restricted inference delegation: admin-approved published assistants run only
+# against server-side department-funded connections with pinned models.
+from open_webui.delegation.db import init_db as init_delegation_db
+from open_webui.delegation.http import register_exception_handlers as register_delegation_handlers
+from open_webui.delegation.router import router as delegation_router
+
+init_delegation_db(engine=engine)
+register_delegation_handlers(app)
+app.include_router(delegation_router, prefix='/api/v1/delegation', tags=['delegation'])
+
 # SCIM 2.0 API for identity management
 if ENABLE_SCIM:
     app.include_router(scim.router, prefix='/api/v1/scim/v2', tags=['scim'])
