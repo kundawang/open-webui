@@ -18,6 +18,8 @@ import markdown
 from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives import serialization
 
+from open_webui.utils.tcp_keepalive import parse_keepalive_settings
+
 # Load .env file
 
 # Use .resolve() to get the canonical path, removing any '..' or '.' components
@@ -740,6 +742,22 @@ try:
         AIOHTTP_POOL_DNS_TTL = 300
 except ValueError:
     AIOHTTP_POOL_DNS_TTL = 300
+
+# TCP keepalive for the shared aiohttp pool (open_webui/utils/session_pool.py).
+# Long-running remote inference can leave a connection idle while the upstream
+# model generates; stateful firewalls/NAT may drop such idle flows before the
+# OS default keepalive timer (Linux: 7200s) probes.  Opt-in and off by
+# default: when disabled the pool creates connectors exactly as before.
+# When enabled, the probe parameters are validated (invalid values fall back
+# to tuned defaults with a warning) and only socket options supported by the
+# current platform are set; unsupported options are skipped with a
+# diagnostic warning.  This never changes TLS, proxy, retry or timeout
+# behavior.
+_KEEPALIVE_SETTINGS = parse_keepalive_settings(os.environ)
+AIOHTTP_POOL_TCP_KEEPALIVE = _KEEPALIVE_SETTINGS.enabled
+AIOHTTP_POOL_KEEPALIVE_IDLE = _KEEPALIVE_SETTINGS.idle
+AIOHTTP_POOL_KEEPALIVE_INTERVAL = _KEEPALIVE_SETTINGS.interval
+AIOHTTP_POOL_KEEPALIVE_COUNT = _KEEPALIVE_SETTINGS.count
 
 # Target chunks buffered before insertion, rounded up to a whole embedding batch.
 try:
