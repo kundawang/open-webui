@@ -1395,6 +1395,7 @@ async def chat_web_search_handler(request: Request, form_data: dict, extra_param
 
             form_data['files'] = files
 
+            engine_failures = results.get('engine_failures', [])
             await event_emitter(
                 {
                     'type': 'status',
@@ -1403,6 +1404,9 @@ async def chat_web_search_handler(request: Request, form_data: dict, extra_param
                         'description': 'Searched {{count}} sites',
                         'urls': results['filenames'],
                         'items': results.get('items', []),
+                        # Partial-failure notices from parallel engines.
+                        # Empty list means every configured source succeeded.
+                        'engine_failures': engine_failures,
                         'done': True,
                     },
                 }

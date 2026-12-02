@@ -62,6 +62,10 @@
 
 	let webConfig: any = null;
 
+	// Text representation of WEB_SEARCH_ENGINE_ACCESS; parsed back to an
+	// object on save so invalid JSON is rejected before it reaches the API.
+	let engineAccessText = '{}';
+
 	let savedConfig: Record<string, any> | null = null;
 	$: settingLabels = {
 		ENABLE_WEB_SEARCH: $i18n.t('settings.admin.web.webSearch.label'),
@@ -225,11 +229,25 @@
 				? JSON.parse(webConfig.LINKUP_SEARCH_PARAMS)
 				: (webConfig.LINKUP_SEARCH_PARAMS ?? {});
 
+		// Parse engine access grants; surface malformed JSON instead of
+		// persisting a broken permission map.
+		let engineAccess: Record<string, any> = {};
+		try {
+			engineAccess = engineAccessText.trim() ? JSON.parse(engineAccessText) : {};
+			if (typeof engineAccess !== 'object' || Array.isArray(engineAccess) || engineAccess === null) {
+				throw new Error('Engine access grants must be a JSON object');
+			}
+		} catch (error) {
+			toast.error(`Invalid engine access grants JSON: ${error}`);
+			return;
+		}
+
 		const res = await updateRAGConfig(localStorage.token, {
 			web: {
 				...webConfig,
 				EXA_MAX_CONTENT_LENGTH: webConfig.EXA_MAX_CONTENT_LENGTH ?? null,
-				LINKUP_SEARCH_PARAMS: linkupParams
+				LINKUP_SEARCH_PARAMS: linkupParams,
+				WEB_SEARCH_ENGINE_ACCESS: engineAccess
 			}
 		});
 
@@ -284,6 +302,30 @@
 				typeof webConfig.LINKUP_SEARCH_PARAMS === 'object'
 					? JSON.stringify(webConfig.LINKUP_SEARCH_PARAMS ?? {}, null, 2)
 					: (webConfig.LINKUP_SEARCH_PARAMS ?? '');
+
+			// Multi-engine defaults: normalize legacy comma strings and
+			// guarantee the access map and timeout always have a value.
+			if (typeof webConfig.WEB_SEARCH_MULTI_ENGINE === 'string') {
+				webConfig.WEB_SEARCH_MULTI_ENGINE = webConfig.WEB_SEARCH_MULTI_ENGINE.split(',').filter(Boolean);
+			} else if (!Array.isArray(webConfig.WEB_SEARCH_MULTI_ENGINE)) {
+				webConfig.WEB_SEARCH_MULTI_ENGINE = [];
+			}
+			webConfig.WEB_SEARCH_MULTI_ENGINE = webConfig.WEB_SEARCH_MULTI_ENGINE.filter(
+				(engine) => engine !== webConfig.WEB_SEARCH_ENGINE
+			);
+			if (
+				webConfig.WEB_SEARCH_ENGINE_TIMEOUT === null ||
+				webConfig.WEB_SEARCH_ENGINE_TIMEOUT === undefined
+			) {
+				webConfig.WEB_SEARCH_ENGINE_TIMEOUT = 10;
+			}
+			if (
+				typeof webConfig.WEB_SEARCH_ENGINE_ACCESS !== 'object' ||
+				webConfig.WEB_SEARCH_ENGINE_ACCESS === null
+			) {
+				webConfig.WEB_SEARCH_ENGINE_ACCESS = {};
+			}
+			engineAccessText = JSON.stringify(webConfig.WEB_SEARCH_ENGINE_ACCESS, null, 2);
 
 			savedConfig = structuredClone(webConfig);
 		}
@@ -363,6 +405,68 @@
 							{/each}
 						</SettingsSelect>
 					</AdminSettingRow>
+
+					{#if webConfig.WEB_SEARCH_ENGINE}
+						<AdminSettingRow
+							label="Parallel search engines"
+							description="Additional engines queried in parallel with the primary engine. Results are merged, deduplicated by canonical URL, and interleaved by rank. Per-engine access is controlled below; engines a user cannot access are never requested."
+							let:labelId
+						>
+							<div
+								id={`${labelId}-control`}
+								class="flex flex-wrap gap-1.5"
+								role="group"
+								aria-label="Parallel search engines"
+							>
+								{#each webSearchEngines.filter((e) => e !== webConfig.WEB_SEARCH_ENGINE) as engine}
+									<button
+										type="button"
+										class="rounded-full border px-2.5 py-1 text-xs transition {webConfig.WEB_SEARCH_MULTI_ENGINE?.includes(
+											engine
+										)
+											? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-300'
+											: 'border-base-100 dark:border-base-800 text-base-600 dark:text-base-400 hover:border-base-200'}"
+										on:click={() => {
+											const current = webConfig.WEB_SEARCH_MULTI_ENGINE ?? [];
+											webConfig.WEB_SEARCH_MULTI_ENGINE = current.includes(engine)
+												? current.filter((e) => e !== engine)
+												: [...current, engine];
+										}}
+										aria-pressed={webConfig.WEB_SEARCH_MULTI_ENGINE?.includes(engine) ?? false}
+									>
+										{engine === 'duckduckgo' ? 'DDGS' : engine}
+									</button>
+								{/each}
+							</div>
+						</AdminSettingRow>
+
+						<AdminSettingRow
+							label="Per-engine timeout (seconds)"
+							description="A hung engine is abandoned after this delay while the other engines still return results. 0 uses the shared HTTP client timeout only."
+							let:labelId
+						>
+							<input
+								id={`${labelId}-control`}
+								type="number"
+								min="0"
+								step="0.5"
+								class="w-32 rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs outline-hidden focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03]"
+								bind:value={webConfig.WEB_SEARCH_ENGINE_TIMEOUT}
+							/>
+						</AdminSettingRow>
+
+						<AdminSettingField
+							label="Engine access grants"
+							description='JSON mapping each engine to an access_grants list. An engine without grants is admin-only: non-admin users never send requests to it and never see it in citations. Use {"principal_type":"user","principal_id":"*","permission":"read"} to share with everyone.'
+						>
+							<Textarea
+								className={textareaClass}
+								placeholder='{"searxng": [{"principal_type": "user", "principal_id": "*", "permission": "read"}]}'
+								bind:value={engineAccessText}
+								maxSize={20}
+							/>
+						</AdminSettingField>
+					{/if}
 				{/if}
 
 				{#if webConfig.ENABLE_WEB_SEARCH && webConfig.WEB_SEARCH_ENGINE !== ''}

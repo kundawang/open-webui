@@ -245,3 +245,10 @@ flake8-import-conventions.aliases = { datetime = "dt" }
 flake8-quotes.inline-quotes = "single"
 mccabe.max-complexity = 10
 pydocstyle.convention = "google"
+
+[tool.pytest.ini_options]
+asyncio_mode = 'auto'
+testpaths = ['backend/open_webui']
+filterwarnings = [
+    'ignore::DeprecationWarning',
+]

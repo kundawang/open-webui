@@ -48,3 +48,9 @@ class SearchResult(BaseModel):
     link: str
     title: str | None
     snippet: str | None
+    # Engine that first returned this result in a multi-engine search.
+    # ``None`` preserves the legacy single-engine payload shape.
+    engine: str | None = None
+    # Every engine that returned the same canonical URL, ordered by the
+    # configured engine priority. Populated by the multi-engine merger.
+    sources: list[str] = []

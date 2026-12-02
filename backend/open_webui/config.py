@@ -1164,6 +1164,39 @@ WEB_SEARCH_CONFIRMATION_CONTENT = os.getenv(
 
 WEB_SEARCH_ENGINE = os.getenv('WEB_SEARCH_ENGINE', '')
 
+# Additional engines queried in parallel with WEB_SEARCH_ENGINE. Accepts a
+# JSON list or a comma-separated string. Empty disables multi-engine mode.
+try:
+    web_search_multi_engine = JSONCodec.loads(os.getenv('WEB_SEARCH_MULTI_ENGINE', '[]'))
+    if not isinstance(web_search_multi_engine, list):
+        web_search_multi_engine = [
+            item.strip() for item in str(web_search_multi_engine).split(',') if item.strip()
+        ]
+except Exception:
+    web_search_multi_engine = [
+        item.strip()
+        for item in os.getenv('WEB_SEARCH_MULTI_ENGINE', '').split(',')
+        if item.strip()
+    ]
+
+WEB_SEARCH_MULTI_ENGINE = web_search_multi_engine
+
+# Per-engine timeout (seconds) for parallel multi-engine searches. 0 means
+# the shared aiohttp client timeout is the only bound.
+WEB_SEARCH_ENGINE_TIMEOUT = float(os.getenv('WEB_SEARCH_ENGINE_TIMEOUT', '10') or 0)
+
+# Per-engine access grants mapping engine name to access_grants lists.
+# Engines without grants are admin-only and are never requested for users
+# who lack access. Example:
+# {"searxng": [{"principal_type": "user", "principal_id": "*",
+#               "permission": "read"}]}
+try:
+    WEB_SEARCH_ENGINE_ACCESS = JSONCodec.loads(os.getenv('WEB_SEARCH_ENGINE_ACCESS', '{}'))
+    if not isinstance(WEB_SEARCH_ENGINE_ACCESS, dict):
+        WEB_SEARCH_ENGINE_ACCESS = {}
+except Exception:
+    WEB_SEARCH_ENGINE_ACCESS = {}
+
 BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL = (
     os.getenv('BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL', 'False').lower() == 'true'
 )
@@ -3094,6 +3127,9 @@ DEFAULT_CONFIG = {
     'web.search.confirmation.enable': ENABLE_WEB_SEARCH_CONFIRMATION,
     'web.search.confirmation.content': WEB_SEARCH_CONFIRMATION_CONTENT,
     'web.search.engine': WEB_SEARCH_ENGINE,
+    'web.search.multi_engine': WEB_SEARCH_MULTI_ENGINE,
+    'web.search.engine_timeout': WEB_SEARCH_ENGINE_TIMEOUT,
+    'web.search.engine_access': WEB_SEARCH_ENGINE_ACCESS,
     'web.search.bypass_embedding_and_retrieval': BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL,
     'web.search.bypass_web_loader': BYPASS_WEB_SEARCH_WEB_LOADER,
     'web.search.result_count': WEB_SEARCH_RESULT_COUNT,

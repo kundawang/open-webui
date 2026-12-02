@@ -61,6 +61,20 @@
 			</a>
 		{/if}
 
+		{#if status?.engine_failures?.length > 0}
+			<div
+				class="pointer-events-auto mx-3 mb-1 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+				role="status"
+			>
+				{#each status.engine_failures as failure}
+					<div class="flex items-center gap-1.5">
+						<span class="font-medium">{failure.engine}:</span>
+						<span>{failure.error}</span>
+					</div>
+				{/each}
+			</div>
+		{/if}
+
 		{#if status?.items}
 			{#each status.items as item, itemIdx}
 				<a
@@ -80,6 +94,21 @@
 						<div class="w-full text-sm line-clamp-1">
 							{item?.title ?? item.link}
 						</div>
+
+						{#if item?.sources?.length > 1}
+							<span
+								class="shrink-0 rounded-full bg-base-100 dark:bg-base-850 px-2 py-0.5 text-[10px] font-medium text-base-500 dark:text-base-400"
+								title={`Sources: ${item.sources.join(', ')}`}
+							>
+								{item.sources.length} sources
+							</span>
+						{:else if item?.engine}
+							<span
+								class="shrink-0 rounded-full bg-base-100 dark:bg-base-850 px-2 py-0.5 text-[10px] font-medium text-base-500 dark:text-base-400"
+							>
+								{item.engine}
+							</span>
+						{/if}
 					</div>
 
 					<div

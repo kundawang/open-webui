@@ -312,7 +312,16 @@ async def search_web(
         results = results[:count] if results else []
 
         return JSONCodec.dumps(
-            [{'title': r.title, 'link': r.link, 'snippet': r.snippet} for r in results],
+            [
+                {
+                    'title': r.title,
+                    'link': r.link,
+                    'snippet': r.snippet,
+                    'engine': r.engine,
+                    'sources': r.sources,
+                }
+                for r in results
+            ],
             ensure_ascii=False,
         )
     except Exception as e:

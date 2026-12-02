@@ -103,6 +103,12 @@ from open_webui.retrieval.web.utils import assert_identity_encoding, get_ssrf_sa
 from open_webui.retrieval.web.main import SearchResult
 from open_webui.retrieval.web.microsoft_web_iq import search_microsoft_web_iq
 from open_webui.retrieval.web.mojeek import search_mojeek
+from open_webui.retrieval.web.multi import (
+    filter_accessible_engines,
+    normalize_url,
+    resolve_engine_list,
+    search_multi_web,
+)
 from open_webui.retrieval.web.ollama import search_ollama_cloud
 from open_webui.retrieval.web.perplexity import search_perplexity
 from open_webui.retrieval.web.perplexity_search import search_perplexity_search
@@ -398,6 +404,9 @@ RETRIEVAL_CONFIG_KEYS = {
     'WEB_SEARCH_CONCURRENT_REQUESTS': 'web.search.concurrent_requests',
     'WEB_SEARCH_DOMAIN_FILTER_LIST': 'web.search.domain.filter_list',
     'WEB_SEARCH_ENGINE': 'web.search.engine',
+    'WEB_SEARCH_MULTI_ENGINE': 'web.search.multi_engine',
+    'WEB_SEARCH_ENGINE_TIMEOUT': 'web.search.engine_timeout',
+    'WEB_SEARCH_ENGINE_ACCESS': 'web.search.engine_access',
     'WEB_SEARCH_RESULT_COUNT': 'web.search.result_count',
     'WEB_SEARCH_TRUST_ENV': 'web.search.trust_env',
     'YACY_PASSWORD': 'web.search.yacy_password',
@@ -698,6 +707,9 @@ async def get_rag_config(request: Request, user=Depends(get_admin_user)):
             'ENABLE_WEB_SEARCH_CONFIRMATION': config['web.search.confirmation.enable'],
             'WEB_SEARCH_CONFIRMATION_CONTENT': config['web.search.confirmation.content'],
             'WEB_SEARCH_ENGINE': config['web.search.engine'],
+            'WEB_SEARCH_MULTI_ENGINE': config['web.search.multi_engine'],
+            'WEB_SEARCH_ENGINE_TIMEOUT': config['web.search.engine_timeout'],
+            'WEB_SEARCH_ENGINE_ACCESS': config['web.search.engine_access'],
             'WEB_SEARCH_TRUST_ENV': config['web.search.trust_env'],
             'WEB_SEARCH_RESULT_COUNT': config['web.search.result_count'],
             'WEB_SEARCH_CONCURRENT_REQUESTS': config['web.search.concurrent_requests'],
@@ -782,6 +794,9 @@ class WebConfig(BaseModel):
     ENABLE_WEB_SEARCH_CONFIRMATION: bool | None = None
     WEB_SEARCH_CONFIRMATION_CONTENT: str | None = None
     WEB_SEARCH_ENGINE: str | None = None
+    WEB_SEARCH_MULTI_ENGINE: list[str] | str | None = None
+    WEB_SEARCH_ENGINE_TIMEOUT: float | None = None
+    WEB_SEARCH_ENGINE_ACCESS: dict | None = None
     WEB_SEARCH_TRUST_ENV: bool | None = None
     WEB_SEARCH_RESULT_COUNT: int | None = None
     WEB_SEARCH_CONCURRENT_REQUESTS: int | None = None
@@ -1165,6 +1180,9 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
             'ENABLE_WEB_SEARCH_CONFIRMATION': config['web.search.confirmation.enable'],
             'WEB_SEARCH_CONFIRMATION_CONTENT': config['web.search.confirmation.content'],
             'WEB_SEARCH_ENGINE': config['web.search.engine'],
+            'WEB_SEARCH_MULTI_ENGINE': config['web.search.multi_engine'],
+            'WEB_SEARCH_ENGINE_TIMEOUT': config['web.search.engine_timeout'],
+            'WEB_SEARCH_ENGINE_ACCESS': config['web.search.engine_access'],
             'WEB_SEARCH_TRUST_ENV': config['web.search.trust_env'],
             'WEB_SEARCH_RESULT_COUNT': config['web.search.result_count'],
             'WEB_SEARCH_CONCURRENT_REQUESTS': config['web.search.concurrent_requests'],
@@ -2266,10 +2284,10 @@ async def process_web(
         )
 
 
-async def search_web(
+async def _search_single_engine(
     request: Request, engine: str, query: str, user=None, *, config: dict | None = None
 ) -> list[SearchResult]:
-    """Dispatch a web search query to the configured engine and return results.
+    """Dispatch a web search query to one engine and return its results.
 
     Providers that have been migrated to async (aiohttp) are awaited natively.
     Legacy sync providers are offloaded via ``asyncio.to_thread`` to avoid
@@ -2645,6 +2663,92 @@ async def search_web(
         raise Exception('No search engine API key found in environment variables')
 
 
+async def _search_web_with_failures(
+    request: Request,
+    engine: str,
+    query: str,
+    user=None,
+    *,
+    config: dict | None = None,
+) -> tuple[list[SearchResult], list[dict]]:
+    """Like :func:`search_web` but also returns per-engine failure notices.
+
+    All data is returned through local variables; nothing is stashed on
+    shared request state, so parallel queries in one request stay isolated.
+    """
+    if config is None:
+        config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
+
+    engines = resolve_engine_list(engine, config.get('web.search.multi_engine'))
+
+    if len(engines) <= 1:
+        return await _search_single_engine(request, engine, query, user, config=config), []
+
+    accessible_engines = await filter_accessible_engines(
+        engines,
+        user,
+        config.get('web.search.engine_access') or {},
+    )
+
+    if not accessible_engines:
+        # Do not reveal configured-but-forbidden engine names here.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
+
+    count = config['web.search.result_count']
+    engine_timeout = config.get('web.search.engine_timeout') or 0
+
+    async def _call(engine_name: str) -> list[SearchResult]:
+        return await _search_single_engine(request, engine_name, query, user, config=config)
+
+    results, failures = await search_multi_web(
+        accessible_engines,
+        _call,
+        query,
+        count,
+        engine_timeout=engine_timeout,
+    )
+
+    if not results and failures:
+        raise Exception('; '.join(f"{item['engine']}: {item['error']}" for item in failures))
+
+    return results, failures
+
+
+async def search_web(
+    request: Request,
+    engine: str,
+    query: str,
+    user=None,
+    *,
+    config: dict | None = None,
+) -> list[SearchResult]:
+    """Search the web using one engine or several engines in parallel.
+
+    When ``web.search.multi_engine`` is empty this delegates straight to
+    :func:`_search_single_engine` and is behaviorally identical to the
+    legacy single-engine path.
+
+    In multi-engine mode the configured engines are queried concurrently
+    with a per-engine timeout.  Engines the requesting user is not
+    authorized to use are filtered out before any request is issued and
+    never appear in the merged results.  A failing or timing-out engine is
+    recorded in the failure list while the remaining engines still return
+    their findings — callers that need those notices should use
+    :func:`_search_web_with_failures`.
+
+    All state lives in local variables — nothing is cached at module
+    scope, so concurrent sessions cannot observe each other's queries or
+    results.
+    """
+    results, _failures = await _search_web_with_failures(
+        request, engine, query, user, config=config
+    )
+    return results
+
+
 @router.post('/process/web/search')
 async def process_web_search(request: Request, form_data: SearchForm, user=Depends(get_verified_user)):
     config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
@@ -2662,6 +2766,9 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
 
     urls = []
     result_items = []
+    # Request-local failure collection. Never stored on a shared object, so
+    # concurrent sessions cannot see each other's errors or queries.
+    engine_failures: list[dict] = []
 
     try:
         logging.debug('trying to web search with %s', (config['web.search.engine'], form_data.queries))
@@ -2671,35 +2778,45 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
         # Set to 1 for sequential execution (rate-limited APIs like Brave free tier)
         concurrent_limit = config['web.search.concurrent_requests']
 
+        async def run_one_query(query: str) -> tuple[list[SearchResult], list[dict]]:
+            # Failure notices are returned through the call stack instead
+            # of shared mutable state, keeping parallel queries isolated.
+            return await _search_web_with_failures(
+                request,
+                config['web.search.engine'],
+                query,
+                user,
+                config=config,
+            )
+
         if concurrent_limit:
             # Limited concurrency with semaphore
             semaphore = asyncio.Semaphore(concurrent_limit)
 
             async def search_query_with_semaphore(query):
                 async with semaphore:
-                    return await search_web(
-                        request,
-                        config['web.search.engine'],
-                        query,
-                        user,
-                        config=config,
-                    )
+                    return await run_one_query(query)
 
             search_tasks = [search_query_with_semaphore(query) for query in form_data.queries]
         else:
             # Unlimited parallel execution
-            search_tasks = [
-                search_web(
-                    request,
-                    config['web.search.engine'],
-                    query,
-                    user,
-                    config=config,
-                )
-                for query in form_data.queries
-            ]
+            search_tasks = [run_one_query(query) for query in form_data.queries]
 
-        search_results = await asyncio.gather(*search_tasks)
+        # return_exceptions keeps one failed query (or one fully failed
+        # engine batch) from discarding every other query's results.
+        settled = await asyncio.gather(*search_tasks, return_exceptions=True)
+
+        search_results = []
+        query_errors: list[str] = []
+        for query, outcome in zip(form_data.queries, settled):
+            if isinstance(outcome, Exception):
+                log.warning('Web search query %r failed: %s', query, outcome)
+                query_errors.append(str(outcome))
+                search_results.append([])
+            else:
+                query_results, query_failures = outcome
+                engine_failures.extend(query_failures)
+                search_results.append(query_results)
 
         for result in search_results:
             if result:
@@ -2708,7 +2825,16 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
                         result_items.append(item)
                         urls.append(item.link)
 
-        urls = list(dict.fromkeys(urls))
+        # Deduplicate on the same canonical URL rule the merger uses, so
+        # the citation list and the ranked items stay consistent.
+        deduped_urls: list[str] = []
+        seen_urls: set[str] = set()
+        for url in urls:
+            key = normalize_url(url) or url
+            if key not in seen_urls:
+                seen_urls.add(key)
+                deduped_urls.append(url)
+        urls = deduped_urls
         log.debug('urls: %s', urls)
 
     except Exception as e:
@@ -2719,9 +2845,17 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
         )
 
     if len(urls) == 0:
+        detail = 'No results found from web search'
+        if engine_failures:
+            detail = ERROR_MESSAGES.DEFAULT(
+                '; '.join(f"{item['engine']}: {item['error']}" for item in engine_failures),
+                detail,
+            )
+        elif query_errors:
+            detail = ERROR_MESSAGES.DEFAULT('; '.join(query_errors), detail)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=ERROR_MESSAGES.DEFAULT('No results found from web search'),
+            detail=detail,
         )
 
     try:
@@ -2736,6 +2870,8 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
                         'title': result.title,
                         'snippet': result.snippet,
                         'link': result.link,
+                        'engine': result.engine,
+                        'sources': result.sources,
                     },
                 )
                 for result in search_results
@@ -2759,6 +2895,7 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
                 'collection_name': None,
                 'filenames': urls,
                 'items': result_items,
+                'engine_failures': engine_failures,
                 'docs': [
                     {
                         'content': doc.page_content,
@@ -2801,6 +2938,7 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
                 'collection_names': [collection_name],
                 'items': result_items,
                 'filenames': urls,
+                'engine_failures': engine_failures,
                 'loaded_count': len(docs),
             }
     except HTTPException:
