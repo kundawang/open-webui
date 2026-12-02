@@ -25,6 +25,10 @@ log = logging.getLogger(__name__)
 SURROGATE_RE = re.compile('[\ud800-\udfff]')
 MAX_DIFF_LINES = 5000
 
+# Synthetic user message carrying images extracted from the preceding tool results.
+# It is not a real user turn and must not be picked as a compaction boundary.
+TOOL_RESULT_IMAGE_MESSAGE_TEXT = 'Here are the images from the tool results above. Please analyze them.'
+
 
 def deep_update(d, u):
     for k, v in u.items():
@@ -531,7 +535,7 @@ def convert_output_to_messages(
                 'content': [
                     {
                         'type': 'text',
-                        'text': 'Here are the images from the tool results above. Please analyze them.',
+                        'text': TOOL_RESULT_IMAGE_MESSAGE_TEXT,
                     },
                     *[{'type': 'image_url', 'image_url': {'url': url}} for url in pending_tool_image_urls],
                 ],

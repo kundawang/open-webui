@@ -13,6 +13,7 @@ from open_webui.models.config import Config
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import (
+    TOOL_RESULT_IMAGE_MESSAGE_TEXT,
     convert_output_to_messages,
     get_content_from_message,
     get_last_user_message,
@@ -184,8 +185,15 @@ async def compact_chat_branch(request, user, chat: Any, model_id: str, models: d
         return {'ok': True, 'compacted': False, 'reason': 'empty'}
 
     history, summary = _apply_latest_summary_checkpoint(get_message_list(messages_map, current_id))
-    compacted, messages = history[:-1], history[-1:]
+    # Keep the newest turn; fold every earlier complete turn into the summary.
+    boundary = next(
+        (idx for idx in reversed(_safe_boundary_indexes(history)) if idx < len(history) - 1),
+        0,
+    )
+    compacted, messages = history[:boundary], history[boundary:]
     if not compacted:
+        # No complete earlier turn exists yet (e.g. a single turn, or the chat
+        # ends mid tool turn); the frontend maps this reason to its short-chat toast.
         return {'ok': True, 'compacted': False, 'reason': 'too_short'}
 
     new_summary = await _generate_summary(
@@ -381,22 +389,96 @@ def _reported_tokens(message: dict) -> int:
     return tokens + sum(_estimate_tokens(item) for item in outputs)
 
 
+def _is_tool_result_image_message(message: dict) -> bool:
+    """The synthetic user message holding images extracted from the tool results above."""
+    if message.get('role') != 'user' or not isinstance(message.get('content'), list):
+        return False
+    texts = [part.get('text') for part in message['content'] if isinstance(part, dict) and part.get('type') == 'text']
+    return TOOL_RESULT_IMAGE_MESSAGE_TEXT in texts
+
+
+def _is_user_turn_boundary(message: dict) -> bool:
+    """A real user turn begins here; synthetic tool-image flushes are not user turns."""
+    return message.get('role') == 'user' and not _is_tool_result_image_message(message)
+
+
+def _tool_call_ids(message: dict) -> set[str]:
+    ids = {call.get('id') for call in message.get('tool_calls') or [] if call.get('id')}
+    # Stored replies keep their tool calls as output items instead of tool_calls.
+    for call in (
+        call
+        for converted in convert_output_to_messages(message.get('output'))
+        for call in converted.get('tool_calls', [])
+    ):
+        if call.get('id'):
+            ids.add(call['id'])
+    return ids
+
+
+def _tool_result_ids(message: dict) -> set[str]:
+    if message.get('role') == 'tool':
+        return {message['tool_call_id']} if message.get('tool_call_id') else set()
+    # Stored envelopes keep call and result items together in their output list.
+    return {
+        item.get('call_id')
+        for item in message.get('output') or []
+        if isinstance(item, dict) and item.get('type') == 'function_call_output' and item.get('call_id')
+    }
+
+
+def _is_safe_compaction_boundary(messages: list[dict], index: int) -> bool:
+    """Cutting before ``index`` keeps every tool call/result batch and trailing image intact."""
+    return index in _safe_boundary_indexes(messages)
+
+
+def _safe_boundary_indexes(messages: list[dict]) -> list[int]:
+    """All indexes where a complete, balanced user turn can start the retained slice.
+
+    The per-message tool ids are computed once; a reverse suffix walk then marks an
+    index safe when the retained slice has no orphan tool result and no tool call
+    missing its result. Synthetic tool-image flush messages never qualify.
+    """
+    requested_by_index = [
+        _tool_call_ids(message) if message.get('role') == 'assistant' else set() for message in messages
+    ]
+    answered_by_index = [_tool_result_ids(message) for message in messages]
+
+    safe_indexes = []
+    suffix_requested: set[str] = set()
+    suffix_answered: set[str] = set()
+    for index in range(len(messages) - 1, -1, -1):
+        suffix_requested |= requested_by_index[index]
+        suffix_answered |= answered_by_index[index]
+        if index > 0 and _is_user_turn_boundary(messages[index]) and suffix_requested == suffix_answered:
+            safe_indexes.append(index)
+    safe_indexes.reverse()
+    return safe_indexes
+
+
 def _find_compaction_boundary(messages: list[dict], retention_percentage: int = 40) -> int:
+    """Index of the first retained message; always the start of a complete user turn.
+
+    A boundary is only safe when the retained slice starts on a real user message and
+    keeps every tool call/result batch (and the image messages following it) together,
+    so an isolated tool result never reaches the model. When the retention target does
+    not leave such a boundary, the earliest safe user turn is used so the context still
+    shrinks; 0 means no safe boundary exists and the full history is kept.
+    """
     retention_percentage = _clamp_retention_percentage(retention_percentage)
     keep_count = max(2, len(messages) * retention_percentage // 100)
     target = max(1, len(messages) - keep_count)
-    if any(message.get('role') == 'tool' for message in messages):
-        # Keep each call/result batch and its following image messages together.
-        boundaries = [
-            idx
-            for idx, message in enumerate(messages)
-            if message.get('role') == 'assistant' and message.get('tool_calls')
-        ][1:]
-    else:
-        boundaries = [idx for idx, message in enumerate(messages) if message.get('role') == 'user'][1:]
-        # The first later user turn stays a valid boundary even inside the retained share.
-        target = max(target, min(boundaries, default=0))
-    return next((idx for idx in reversed(boundaries) if idx <= target), 0)
+
+    safe_boundaries = _safe_boundary_indexes(messages)
+    if not safe_boundaries:
+        return 0
+
+    preferred = next((idx for idx in reversed(safe_boundaries) if idx <= target), None)
+    if preferred is not None:
+        return preferred
+
+    # Over threshold but the target lands inside one long turn: compact up to the first
+    # safe user turn anyway, instead of letting the history grow past the threshold.
+    return safe_boundaries[0]
 
 
 async def _generate_summary(

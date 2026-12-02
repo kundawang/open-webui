@@ -135,6 +135,7 @@ from open_webui.utils.misc import (
     prepend_to_first_user_message_content,
     set_last_user_message_content,
     strip_empty_content_blocks,
+    TOOL_RESULT_IMAGE_MESSAGE_TEXT,
 )
 from open_webui.utils.models import check_model_access
 from open_webui.utils.oauth import get_system_oauth_token
@@ -6222,7 +6223,7 @@ async def streaming_chat_response_handler(response, ctx):
                                         'content': [
                                             {
                                                 'type': 'text',
-                                                'text': 'Here are the images from the tool results above. Please analyze them.',
+                                                'text': TOOL_RESULT_IMAGE_MESSAGE_TEXT,
                                             },
                                             *[{'type': 'image_url', 'image_url': {'url': url}} for url in image_urls],
                                         ],
