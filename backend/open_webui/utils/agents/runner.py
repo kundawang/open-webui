@@ -12,9 +12,15 @@ from open_webui.events import EVENTS, publish_event
 from open_webui.utils.machines import machine_id_of
 from open_webui.models.chats import Chats
 from open_webui.utils.chat_id import is_saved_chat_id
+from open_webui.utils.chat_uploads import classify_attachment
 from open_webui.utils.middleware import convert_url_images_to_base64, publish_chat_finished_event
 from open_webui.utils.misc import get_message_list
-from open_webui.utils.machines import get_machine_file, get_machine_json, upload_files_to_machine
+from open_webui.utils.machines import (
+    get_machine_file,
+    get_machine_json,
+    upload_chat_managed_files,
+    upload_files_to_machine,
+)
 from open_webui.utils.subagents import get_queued_messages, insert_queued_turn
 
 from .session import get_resume_point
@@ -171,10 +177,17 @@ async def run(request, form_data, user, metadata, model):
     output.state['cwd'] = cwd
     files = copy.deepcopy((metadata.get('user_message') or {}).get('files') or form_data.get('files') or [])
     uploads = [f for f in files if f.get('type') != 'filesystem' and f.get('id')]
-    await upload_files_to_machine(request, user, uploads, metadata, {})
+    # Archives and attachments explicitly handed to the terminal go into the
+    # chat's managed directory (outside the terminal's cwd/repository); other
+    # files keep the existing cwd upload path.
+    managed_uploads = [f for f in uploads if classify_attachment(attachment=f).route == 'terminal']
+    managed_ids = {id(entry) for entry in managed_uploads}
+    legacy_uploads = [entry for entry in uploads if id(entry) not in managed_ids]
+    await upload_chat_managed_files(request, user, managed_uploads, metadata, {})
+    await upload_files_to_machine(request, user, legacy_uploads, metadata, {})
     if any(f.get('machine_error') for f in uploads):
         raise ValueError('An attachment could not be uploaded to the agent environment')
-    paths = [f['machine_path'] for f in uploads]
+    paths = [f['machine_path'] for f in uploads if f.get('machine_path')]
     for file in files:
         if file.get('type') == 'filesystem':
             if machine_id_of(file) != agent['machine_id']:

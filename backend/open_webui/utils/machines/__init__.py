@@ -788,6 +788,179 @@ async def upload_files_to_machine(request, user, files: list[dict], metadata: di
             entry['machine_error'] = 'File saved in Open WebUI, but the selected terminal is unavailable.'
 
 
+async def upload_chat_managed_files(  # noqa: C901 - guards plus per-file delivery and error branching
+    request, user, files: list[dict], metadata: dict, extra_params: dict | None = None
+):
+    """Deliver terminal-bound attachments into the chat's managed terminal directory.
+
+    The legacy :func:`upload_files_to_machine` drops every file into the
+    terminal's current working directory (often a code repository) under a
+    file-id name. This variant routes attachments that are explicitly meant
+    for the terminal and archives that document extraction cannot parse into
+    ``<home>/.open-webui/chat-uploads/<chat_id>/`` -- a per-chat managed
+    directory outside any repository -- keeping the original (sanitized,
+    collision-free) name. Only the resulting chat-scoped path is recorded on
+    the entry as ``machine_path``; a failed delivery sets ``machine_error``
+    and no path, so the model never receives a path to a missing file.
+
+    Ordinary documents are expected to keep the retrieval/extraction flow and
+    are filtered out here.
+    """
+    from open_webui.utils.chat_uploads import (
+        ChatUploadError,
+        classify_attachment,
+        machine_chat_upload_directory,
+        unique_display_name,
+        validate_chat_id,
+        validate_machine_path,
+    )
+
+    metadata = metadata or {}
+    extra_params = extra_params or {}
+    chat_id = metadata.get('chat_id')
+    if not metadata.get('machine_id') or not files:
+        return
+    # The managed directory is keyed by a saved chat id; temporary chats keep
+    # the previous upload behaviour.
+    if not is_saved_chat_id(chat_id):
+        return
+    try:
+        validate_chat_id(chat_id)
+    except ChatUploadError:
+        return
+
+    terminal_entries = [
+        entry
+        for entry in files
+        if isinstance(entry, dict) and classify_attachment(attachment=entry).route == 'terminal'
+    ]
+    if not terminal_entries:
+        return
+
+    try:
+        cwd_info = await asyncio.wait_for(
+            get_machine_json(request, user, metadata, '/files/cwd', extra_params),
+            timeout=AIOHTTP_CLIENT_TIMEOUT_MACHINE,
+        )
+        if not isinstance(cwd_info, dict):
+            raise ValueError('Machine working directory unavailable')
+        managed_dir = machine_chat_upload_directory(cwd_info.get('home') or cwd_info.get('cwd'), chat_id)
+
+        # Ensure the per-chat directory exists. Older Open Terminal builds may
+        # lack /files/mkdir; the upload endpoint creates parent directories in
+        # current builds, so a failure here is non-fatal.
+        await asyncio.wait_for(
+            get_machine_json(
+                request,
+                user,
+                metadata,
+                '/files/mkdir',
+                extra_params,
+                method='POST',
+                body={'path': managed_dir},
+            ),
+            timeout=AIOHTTP_CLIENT_TIMEOUT_MACHINE,
+        )
+
+        # Seed the collision set from the remote directory so repeated turns and
+        # retries never overwrite an earlier upload of the same name.
+        existing_names: set[str] = set()
+        listing = await asyncio.wait_for(
+            get_machine_json(
+                request,
+                user,
+                metadata,
+                f'/files/list?directory={quote(managed_dir, safe="")}',
+                extra_params,
+            ),
+            timeout=AIOHTTP_CLIENT_TIMEOUT_MACHINE,
+        )
+        if isinstance(listing, dict) and isinstance(listing.get('entries'), list):
+            existing_names = {
+                entry.get('name')
+                for entry in listing['entries']
+                if isinstance(entry, dict) and isinstance(entry.get('name'), str)
+            }
+    except Exception as error:
+        log.warning('Managed chat upload directory unavailable (%s)', type(error).__name__)
+        for entry in terminal_entries:
+            entry.pop('machine_path', None)
+            entry['machine_error'] = 'File saved in Open WebUI, but the selected terminal is unavailable.'
+        return
+
+    for entry in terminal_entries:
+        try:
+            file_id = entry.get('id')
+            if not file_id:
+                # Browser-direct filesystem attachments already carry the
+                # machine path they were uploaded to (the frontend targets the
+                # same managed directory convention).
+                if entry.get('type') == 'filesystem' and isinstance(entry.get('path'), str):
+                    entry['machine_path'] = entry['path']
+                continue
+            name = entry.get('name') or entry.get('filename') or str(file_id)
+            unique_name = unique_display_name(name, existing_names)
+            result = await asyncio.wait_for(
+                get_machine_json(
+                    request,
+                    user,
+                    metadata,
+                    f'/files/upload?directory={quote(managed_dir, safe="")}',
+                    extra_params,
+                    file={'id': file_id, 'name': unique_name},
+                ),
+                timeout=AIOHTTP_CLIENT_TIMEOUT_MACHINE,
+            )
+            if not isinstance(result, dict) or not isinstance(result.get('path'), str) or not result['path']:
+                raise ValueError('Machine upload failed')
+            entry['machine_path'] = validate_machine_path(managed_dir, result['path'])
+            entry['chat_managed_dir'] = managed_dir
+            entry.pop('machine_error', None)
+            existing_names.add(unique_name)
+        except Exception as error:
+            log.warning('Managed chat file upload failed (%s)', type(error).__name__)
+            entry.pop('machine_path', None)
+            entry['machine_error'] = (
+                'File saved in Open WebUI, but upload to the chat’s managed terminal folder failed.'
+            )
+
+
+async def delete_chat_managed_machine_dir(request, user, chat_id: str, machine_id: str | None = None) -> bool:
+    """Best-effort removal of a chat's managed directory on its terminal machine.
+
+    Chat deletion always removes the Open WebUI-side managed directory via
+    :func:`open_webui.utils.chat_uploads.safe_remove_chat_uploads`. The remote
+    copy is removed here when the machine is reachable; a disconnected terminal
+    is logged and does not fail the deletion (deterministic local cleanup).
+    """
+    from open_webui.utils.chat_uploads import machine_chat_upload_directory, validate_chat_id
+
+    if not is_saved_chat_id(chat_id) or not machine_id:
+        return False
+    try:
+        validate_chat_id(chat_id)
+    except Exception:
+        return False
+    metadata = {'chat_id': chat_id, 'machine_id': machine_id}
+    try:
+        cwd_info = await get_machine_json(request, user, metadata, '/files/cwd', {})
+        if not isinstance(cwd_info, dict):
+            return False
+        managed_dir = machine_chat_upload_directory(cwd_info.get('home') or cwd_info.get('cwd'), chat_id)
+        result = await get_machine_json(
+            request,
+            user,
+            metadata,
+            f'/files/delete?path={quote(managed_dir, safe="")}',
+            {},
+            method='DELETE',
+        )
+        return result is not None
+    except Exception:
+        log.warning('Remote managed chat upload cleanup failed for chat %s', chat_id, exc_info=True)
+        return False
+
+
 async def save_tool_result_to_machine(request, user, metadata: dict | None, content: str) -> str | None:
     """Save a tool's full result where the model's machine tools can read it, and return its path."""
     tools = (metadata or {}).get('tools') or {}

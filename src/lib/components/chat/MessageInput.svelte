@@ -73,7 +73,14 @@
 		isRasterImageContentType
 	} from '$lib/utils';
 	import { uploadFile } from '$lib/apis/files';
-	import { filesystemFile, getCwd, templatesApi, uploadNewFileToMachine } from '$lib/apis/machines';
+	import {
+		createDirectory,
+		filesystemFile,
+		getCwd,
+		joinMachinePath,
+		templatesApi,
+		uploadNewFileToMachine
+	} from '$lib/apis/machines';
 	import { isSavedChatId } from '$lib/utils/chatId';
 	import { generateAutoCompletion } from '$lib/apis';
 	import { deleteFileById } from '$lib/apis/files';
@@ -1060,14 +1067,31 @@
 			if (server.scope === 'chat' && !isSavedChatId(sessionId))
 				throw new Error('A saved chat is required for this machine');
 
+			const cwdInfo = await getCwd(machine);
 			const cwd =
 				getCurrentDirectory?.(machineIdOf(fileItem)) ||
 				(machineContext?.machineId === machineIdOf(fileItem)
 					? machineContext?.currentDirectory
 					: null) ||
-				(await getCwd(machine))?.cwd;
+				cwdInfo?.cwd;
 			if (!cwd) throw new Error($i18n.t('Could not determine the upload folder.'));
-			const uploadedFile = await uploadNewFileToMachine(machine, cwd, fileItem.file);
+
+			// Upload terminal-bound attachments into this chat's managed directory
+			// (<home>/.open-webui/chat-uploads/<chatId>) instead of the terminal's
+			// current working directory, which is often a code repository and would
+			// otherwise be polluted with the attached files. Only saved chats have
+			// a stable per-chat directory; unsaved drafts keep the cwd behaviour.
+			let uploadDirectory = cwd;
+			if (isSavedChatId(sessionId)) {
+				uploadDirectory = joinMachinePath(
+					cwdInfo?.home || cwd,
+					`.open-webui/chat-uploads/${sessionId}`
+				);
+				// Best effort: current Open Terminal creates parent directories on
+				// upload; older builds expose /files/mkdir which we call when present.
+				await createDirectory(machine, uploadDirectory).catch(() => null);
+			}
+			const uploadedFile = await uploadNewFileToMachine(machine, uploadDirectory, fileItem.file);
 			if (!uploadedFile) throw new Error($i18n.t('Failed to upload file.'));
 
 			fileItem.status = 'uploaded';

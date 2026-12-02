@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Literal
 from uuid import uuid4
@@ -8,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from open_webui.utils.machines import (
+    delete_chat_managed_machine_dir,
     get_folder_directory,
     machine_id_of,
     normalize_machine_id,
@@ -57,6 +59,7 @@ from open_webui.utils.access_control import has_permission, validate_access_gran
 from open_webui.utils.access_control.folders import has_folder_move_access, has_folder_write_access
 from open_webui.utils.auth import bearer_security, get_admin_user, get_current_user, get_verified_user
 from open_webui.utils.chat_fork import build_fork_history
+from open_webui.utils.chat_uploads import safe_remove_chat_uploads
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_message_list
@@ -1877,6 +1880,10 @@ async def delete_chat_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
+    # Read the chat's machine selection before the row is deleted; the remote
+    # managed upload directory is cleaned best-effort after deletion.
+    chat_machine_id = machine_id_of(getattr(chat, 'chat', None) or {})
+
     # Cancel any in-flight LLM tasks (streaming, title/tags generation) before
     # deleting the chat to prevent orphaned requests.
     await stop_item_tasks(request.app.state.redis, id)
@@ -1885,6 +1892,8 @@ async def delete_chat_by_id(
     for child_id in await Chats.get_internal_chat_ids_by_parent_id(id, chat.user_id):
         await stop_item_tasks(request.app.state.redis, child_id)
         await Chats.delete_chat_by_id_and_user_id(child_id, chat.user_id)
+        # Their managed upload directories (if any) must not outlive the chat.
+        await asyncio.to_thread(safe_remove_chat_uploads, child_id)
 
     if user.role == 'admin':
         result = await Chats.delete_chat_by_id(id, db=db)
@@ -1892,6 +1901,16 @@ async def delete_chat_by_id(
         result = await Chats.delete_chat_by_id_and_user_id(id, user.id, db=db)
 
     if result:
+        # Deterministic cleanup of the per-chat managed upload directory on
+        # the Open WebUI host (idempotent, never touches other chats).
+        await asyncio.to_thread(safe_remove_chat_uploads, id)
+        # Best-effort removal of the mirror on the chat's terminal machine; a
+        # disconnected terminal must not block or fail the chat deletion.
+        try:
+            await delete_chat_managed_machine_dir(request, user, id, chat_machine_id)
+        except Exception:
+            log.debug('Remote managed upload cleanup failed for chat %s', id, exc_info=True)
+
         await publish_event(
             request,
             EVENTS.CHAT_DELETED,

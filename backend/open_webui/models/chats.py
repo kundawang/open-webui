@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from copy import deepcopy
+import asyncio
 import logging
 import re
 import time
@@ -22,6 +23,7 @@ from open_webui.models.chat_messages import ChatMessage, ChatMessages
 from open_webui.models.folders import Folders
 from open_webui.models.tags import Tags, delete_resource_tags, get_tag_id, resource_tag_filter
 from open_webui.tasks import has_active_tasks
+from open_webui.utils.chat_uploads import safe_remove_chat_uploads
 from open_webui.utils.misc import get_output_text, sanitize_data_for_db, sanitize_text_for_db
 from open_webui.utils.session_records import has_pending_tool_approval
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -2927,6 +2929,8 @@ class ChatTable:
                 await session.execute(delete(Chat).filter_by(id=id))
                 await session.commit()
                 await emit_changes(recipients)
+                # Remove this chat's managed terminal-upload directory (best-effort).
+                await asyncio.to_thread(safe_remove_chat_uploads, id)
 
                 return True and await self.delete_shared_chat_by_chat_id(id, db=session)
         except Exception:
@@ -2949,6 +2953,8 @@ class ChatTable:
                 await session.execute(delete(Chat).filter_by(id=id, user_id=user_id))
                 await session.commit()
                 await emit_changes(recipients)
+                # Remove this chat's managed terminal-upload directory (best-effort).
+                await asyncio.to_thread(safe_remove_chat_uploads, id)
 
                 return True and await self.delete_shared_chat_by_chat_id(id, db=session)
         except Exception:
@@ -2959,6 +2965,9 @@ class ChatTable:
             async with get_async_db_context(db) as session:
                 await self.delete_shared_chats_by_user_id(user_id, db=session)
 
+                deleted_chat_ids = (
+                    await session.execute(select(Chat.id).filter_by(user_id=user_id))
+                ).scalars().all()
                 chat_id_subquery = select(Chat.id).filter_by(user_id=user_id).scalar_subquery()
                 await session.execute(
                     update(AutomationRun)
@@ -2978,6 +2987,8 @@ class ChatTable:
                 await session.execute(delete(Chat).filter_by(user_id=user_id))
                 await session.commit()
                 await emit_changes(recipients)
+                for chat_id in deleted_chat_ids:
+                    await asyncio.to_thread(safe_remove_chat_uploads, chat_id)
 
                 return True
         except Exception:
@@ -2991,6 +3002,7 @@ class ChatTable:
         try:
             async with get_async_db_context(db) as session:
                 chat_ids_stmt = select(Chat.id).filter_by(user_id=user_id, folder_id=folder_id)
+                deleted_chat_ids = (await session.execute(chat_ids_stmt)).scalars().all()
                 await session.execute(
                     update(AutomationRun).filter(AutomationRun.chat_id.in_(chat_ids_stmt)).values(chat_id=None)
                 )
@@ -3011,6 +3023,8 @@ class ChatTable:
                 await session.execute(delete(Chat).filter_by(user_id=user_id, folder_id=folder_id))
                 await session.commit()
                 await emit_changes(recipients)
+                for chat_id in deleted_chat_ids:
+                    await asyncio.to_thread(safe_remove_chat_uploads, chat_id)
 
                 return True
         except Exception:
