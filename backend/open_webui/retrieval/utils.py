@@ -293,11 +293,54 @@ def _get_content_from_url_sync(request, url: str, config: dict):
 
 
 CHUNK_HASH_KEY = '_chunk_hash'
+CHUNK_DEDUP_KEY = '_chunk_dedup_id'
 
 
 def _content_hash(text: str) -> str:
     """SHA-256 hash of text, used as a stable chunk identifier for RRF dedup."""
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _source_identity(metadata: dict | None) -> str:
+    """Stable identity of the user-visible source a chunk belongs to.
+
+    Dedup must never merge chunks from different sources: identical text
+    in two different files has to stay citable for both files. Prefers
+    ``file_id``; legacy metadata without it falls back deterministically
+    to the user-visible source name, then to the file-level content hash,
+    so chunks from different user-visible sources are never merged.
+    """
+    metadata = metadata or {}
+    file_id = metadata.get('file_id')
+    if file_id:
+        return f'file:{file_id}'
+    source = metadata.get('source') or metadata.get('name')
+    if source:
+        return f'source:{source}'
+    file_hash = metadata.get('hash')
+    if file_hash:
+        return f'hash:{file_hash}'
+    return 'unknown'
+
+
+def _chunk_dedup_id(document: str, metadata: dict | None) -> str:
+    """Dedup key combining stable source identity with segment (chunk) identity.
+
+    The same chunk recalled by multiple queries from the same source
+    collapses to a single entry; identical text from different sources
+    does not.
+    """
+    metadata = metadata or {}
+    segment = metadata.get(CHUNK_HASH_KEY) or _content_hash(document)
+    return f'{_source_identity(metadata)}|{segment}'
+
+
+def _stamp_chunk_identity(document: str, metadata: dict | None) -> dict:
+    """Return a copy of metadata stamped with the chunk hash and the
+    source-aware dedup id used for RRF/merge deduplication."""
+    metadata = {**(metadata or {}), CHUNK_HASH_KEY: _content_hash(document)}
+    metadata[CHUNK_DEDUP_KEY] = _chunk_dedup_id(document, metadata)
+    return metadata
 
 
 class VectorSearchRetriever(BaseRetriever):
@@ -404,8 +447,7 @@ def _search_result_to_documents(result: SearchResult | None) -> list[Document]:
     docs = []
     for idx in range(len(ids)):
         document = documents[idx]
-        metadata = dict(metadatas[idx] or {})
-        metadata[CHUNK_HASH_KEY] = _content_hash(document)
+        metadata = _stamp_chunk_identity(document, metadatas[idx])
         if idx < len(distances):
             metadata.setdefault('score', distances[idx])
         docs.append(Document(metadata=metadata, page_content=document))
@@ -530,7 +572,7 @@ async def query_doc_with_hybrid_search(
 
     original_texts = collection_result.documents[0]
     bm25_metadatas = [
-        {**meta, CHUNK_HASH_KEY: _content_hash(original_texts[idx])}
+        _stamp_chunk_identity(original_texts[idx], meta)
         for idx, meta in enumerate(collection_result.metadatas[0])
     ]
 
@@ -550,24 +592,26 @@ async def query_doc_with_hybrid_search(
         top_k=k,
     )
 
-    # Use CHUNK_HASH_KEY for dedup so enriched BM25 texts don't defeat RRF
+    # Use CHUNK_DEDUP_KEY (source identity + chunk hash) for RRF dedup so
+    # enriched BM25 texts don't defeat it, and identical chunks from
+    # different files are not merged into a single citable source.
     if hybrid_bm25_weight <= 0:
         ensemble_retriever = EnsembleRetriever(
             retrievers=[vector_search_retriever],
             weights=[1.0],
-            id_key=CHUNK_HASH_KEY,
+            id_key=CHUNK_DEDUP_KEY,
         )
     elif hybrid_bm25_weight >= 1:
         ensemble_retriever = EnsembleRetriever(
             retrievers=[bm25_retriever],
             weights=[1.0],
-            id_key=CHUNK_HASH_KEY,
+            id_key=CHUNK_DEDUP_KEY,
         )
     else:
         ensemble_retriever = EnsembleRetriever(
             retrievers=[bm25_retriever, vector_search_retriever],
             weights=[hybrid_bm25_weight, 1.0 - hybrid_bm25_weight],
-            id_key=CHUNK_HASH_KEY,
+            id_key=CHUNK_DEDUP_KEY,
         )
 
     compressor = RerankCompressor(
@@ -630,7 +674,7 @@ def merge_get_results(get_results: list[dict]) -> dict:
 
 def merge_and_sort_query_results(query_results: list[dict], k: int) -> dict:
     # Initialize lists to store combined data
-    combined = dict()  # To store documents with unique document hashes
+    combined = dict()  # To store documents with unique (source, chunk) dedup ids
 
     for data in query_results:
         if (
@@ -646,15 +690,18 @@ def merge_and_sort_query_results(query_results: list[dict], k: int) -> dict:
 
         for distance, document, metadata in zip(distances, documents, metadatas):
             if isinstance(document, str):
-                doc_hash = (metadata or {}).get(CHUNK_HASH_KEY) or _content_hash(document)
+                # Dedup by stable source identity + segment identity, so
+                # identical text from two different files stays citable for
+                # both, while repeated recalls of the same chunk collapse.
+                dedup_id = _chunk_dedup_id(document, metadata)
 
-                if doc_hash not in combined:
-                    combined[doc_hash] = (distance, document, metadata)
+                if dedup_id not in combined:
+                    combined[dedup_id] = (distance, document, metadata)
                     continue  # if doc is new, no further comparison is needed
 
                 # if doc is alredy in, but new distance is better, update
-                if distance > combined[doc_hash][0]:
-                    combined[doc_hash] = (distance, document, metadata)
+                if distance > combined[dedup_id][0]:
+                    combined[dedup_id] = (distance, document, metadata)
 
     combined = list(combined.values())
     # Sort the list based on distances
