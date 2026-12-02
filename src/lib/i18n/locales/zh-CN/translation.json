@@ -5189,5 +5189,21 @@
 	"YouTube": "YouTube",
 	"YouTube video player": "YouTube 视频播放器",
 	"Zoom in": "放大",
-	"Zoom out": "缩小"
+	"Zoom out": "缩小",
+	"Generate opening questions with AI": "用 AI 生成开场问题",
+	"Suggest opening questions with AI": "用 AI 建议开场问题",
+	"Write the system instructions before generating opening questions.": "请先填写系统说明，再生成开场问题。",
+	"Suggest opening questions from the current system instructions using the configured task model.": "使用已配置的任务模型，根据当前系统说明建议开场问题。",
+	"Generating opening questions…": "正在生成开场问题…",
+	"Something went wrong.": "出了点问题。",
+	"AI suggestion preview": "AI 建议预览",
+	"Review and choose the questions to add. Nothing is saved until you confirm.": "请审阅并选择要添加的问题；在你确认前不会写入设置。",
+	"The instructions were changed by another author or your access was revoked. Generate a new preview before applying.": "系统说明已被其他作者修改，或你的编辑权限已被撤销。请重新生成预览后再应用。",
+	"Select all": "全选",
+	"Discard preview": "放弃预览",
+	"Add selected": "添加所选",
+	"Adding…": "添加中…",
+	"Selected opening questions were added to the assistant.": "所选开场问题已添加到助手设置。",
+	"Selected opening questions were added to the prompt list.": "所选开场问题已添加到提示词列表。",
+	"Select at least one opening question.": "请至少选择一个开场问题。"
 }

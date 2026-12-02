@@ -537,3 +537,72 @@ export const setProductionModelVersion = async (token: string, id: string, versi
 	if (!response.ok) throw await response.json();
 	return response.json();
 };
+
+// ---------------------------------------------------------------------------
+// AI opening-question suggestions (preview -> explicit author selection)
+// ---------------------------------------------------------------------------
+
+export type PromptSuggestionItem = {
+	content: string;
+	title?: [string, string] | string[] | string;
+};
+
+export type ModelSuggestionPreview = {
+	preview_token: string;
+	model_id: string | null;
+	base_version: string | null;
+	instruction_hash: string;
+	suggestions: PromptSuggestionItem[];
+	count: number;
+};
+
+export type ModelSuggestionConfirmResult = {
+	model: Record<string, unknown>;
+	added: PromptSuggestionItem[];
+	suggestion_prompts: PromptSuggestionItem[];
+	count: number;
+};
+
+export const previewModelSuggestions = async (
+	token: string,
+	payload: {
+		id?: string | null;
+		system?: string;
+		base_model_id?: string | null;
+		context?: { name?: string; description?: string; locale?: string };
+		count?: number;
+	}
+): Promise<ModelSuggestionPreview> => {
+	const response = await fetch(`${WEBUI_API_BASE_URL}/models/suggestions/preview`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify(payload)
+	});
+	if (!response.ok) throw await response.json();
+	return response.json();
+};
+
+export const confirmModelSuggestions = async (
+	token: string,
+	payload: {
+		id: string;
+		preview_token: string;
+		selected: PromptSuggestionItem[] | string[];
+	}
+): Promise<ModelSuggestionConfirmResult> => {
+	const response = await fetch(`${WEBUI_API_BASE_URL}/models/suggestions/confirm`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify(payload)
+	});
+	if (!response.ok) throw await response.json();
+	return response.json();
+};

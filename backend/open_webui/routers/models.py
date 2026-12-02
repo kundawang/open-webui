@@ -7,7 +7,7 @@ import logging
 import posixpath
 from copy import deepcopy
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import unquote
 
 from fastapi import (
@@ -55,7 +55,17 @@ from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.access_control.notes import has_note_access
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.chat_variables import get_chat_variables_schema
-from open_webui.utils.models import get_all_models
+from open_webui.utils.models import add_tether_model, get_all_models
+from open_webui.utils.prompt_suggestions import (
+    MAX_SUGGESTIONS,
+    SuggestionPreviewError,
+    generate_opening_suggestions,
+    instruction_hash,
+    issue_preview_token,
+    merge_suggestions,
+    read_preview_token,
+    sanitize_selected,
+)
 from open_webui.utils.validate import BACKGROUND_IMAGE_MAX_BYTES, validate_background_image
 from open_webui.utils.voice_avatar import (
     ANIMATION_MAX_BYTES,
@@ -133,6 +143,37 @@ def _safe_static_redirect_path(url: str) -> str | None:
 
 def is_valid_model_id(model_id: str) -> bool:
     return model_id and len(model_id) <= 256 and not any(char.isspace() for char in model_id)
+
+
+async def require_model_write_access(model: ModelModel, user, db: AsyncSession) -> None:
+    """Authorize the caller to edit a workspace model.
+
+    Owners, admins (when admin access control bypass is enabled) and holders
+    of a ``write`` access grant pass. Revoked grants therefore fail here on
+    every subsequent preview/confirm call.
+    """
+    if user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL:
+        return
+    if model.user_id == user.id:
+        return
+    if await AccessGrants.has_access(
+        user_id=user.id,
+        resource_type='model',
+        resource_id=model.id,
+        permission='write',
+        db=db,
+    ):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+    )
+
+
+def _model_system_prompt(model: ModelModel) -> str:
+    params = model.params.model_dump() if hasattr(model.params, 'model_dump') else (model.params or {})
+    system = params.get('system')
+    return system if isinstance(system, str) else ''
 
 
 async def _verify_image_access(url: str, user, db):
@@ -831,6 +872,285 @@ async def get_model_by_id(id: str, user=Depends(get_verified_user), db: AsyncSes
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
+
+
+# Opening-question (starter prompt) suggestions
+#
+# The preview endpoint only sends the current system instructions the caller
+# is allowed to edit plus a capped metadata context to the configured task
+# model. It is read-only: suggestions are returned for review and are only
+# persisted by /suggestions/confirm after the author explicitly selects
+# them. Preview tokens bind the response to the model revision/instruction
+# hash at generation time, so a stale preview cannot be applied after another
+# author edits the instructions or the caller's write grant is revoked.
+
+
+class ModelSuggestionContextForm(BaseModel):
+    name: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=2000)
+    locale: str | None = Field(default=None, max_length=20)
+
+
+class ModelSuggestionPreviewForm(BaseModel):
+    # Existing assistant being edited. When omitted the request is a
+    # create-draft preview and ``system`` carries the unsaved instructions.
+    id: str | None = Field(default=None, max_length=256)
+    # Current editor text. For an existing model this defaults to the stored
+    # system prompt when the caller did not pass an unsaved draft.
+    system: str | None = Field(default=None, max_length=20000)
+    base_model_id: str | None = Field(default=None, max_length=256)
+    context: ModelSuggestionContextForm | None = None
+    count: int | None = Field(default=None, ge=1, le=MAX_SUGGESTIONS)
+
+
+class ModelSuggestionConfirmForm(BaseModel):
+    id: str = Field(min_length=1, max_length=256)
+    preview_token: str = Field(min_length=1, max_length=4096)
+    # Explicitly selected items; each is either a string or
+    # {"content": ..., "title": [title, subtitle]}.
+    selected: list[Any] = Field(min_length=1, max_length=MAX_SUGGESTIONS)
+
+
+@router.post('/suggestions/preview')
+async def preview_model_suggestions(
+    request: Request,
+    form_data: ModelSuggestionPreviewForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Generate a review-only list of opening questions via the task model."""
+    model: ModelModel | None = None
+    stored_system = ''
+    context: dict[str, Any] = {}
+    base_version: str | None = None
+    base_model_id = form_data.base_model_id
+
+    if form_data.id:
+        model = await Models.get_model_by_id(form_data.id, db=db)
+        if not model:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=ERROR_MESSAGES.NOT_FOUND,
+            )
+        # Only authors who may edit this assistant may preview its instructions.
+        await require_model_write_access(model, user, db)
+
+        stored_system = _model_system_prompt(model)
+        context = {
+            'name': model.name,
+            'description': model.meta.description if model.meta else None,
+            'locale': form_data.context.locale if form_data.context else None,
+        }
+        base_version = model.version_id
+        base_model_id = form_data.base_model_id or model.base_model_id
+    else:
+        # Create flow: the author is drafting a new assistant. Require the
+        # workspace model-creation permission, but there is no stored revision.
+        if user.role != 'admin' and not await has_permission(
+            user.id, 'workspace.models', await Config.get('user.permissions'), db=db
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=ERROR_MESSAGES.UNAUTHORIZED,
+            )
+        if form_data.context is not None:
+            context = form_data.context.model_dump(exclude_none=True)
+
+    instruction = (form_data.system or '').strip() or stored_system.strip()
+    if not instruction:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Write the assistant system instructions before generating opening questions.',
+        )
+
+    # Resolve the configured task model using the same rules as the other
+    # background task endpoints (admin TASK_MODEL / TASK_MODEL_EXTERNAL).
+    models = await add_tether_model(request, user, base_model_id or form_data.id)
+    # Local import to avoid a router-level import cycle.
+    from open_webui.routers.tasks import get_task_model_generation_config
+
+    default_model_id = base_model_id or (await Config.get('task.model.default')) or ''
+    task_model_id, task_model_params = await get_task_model_generation_config(default_model_id, models)
+    if not task_model_id or task_model_id not in models:
+        configured_task_model = await Config.get('task.model.default')
+        if configured_task_model and configured_task_model in models:
+            task_model_id = configured_task_model
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail='No task model is configured for opening-question suggestions.',
+            )
+
+    try:
+        suggestions = await generate_opening_suggestions(
+            instruction=instruction,
+            context=context,
+            count=form_data.count or MAX_SUGGESTIONS,
+            model_id=task_model_id,
+            request=request,
+            user=user,
+            task_model_params=task_model_params,
+        )
+    except SuggestionPreviewError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - controlled failure, no mutation
+        log.warning('opening-question preview failed for model %s: %s', form_data.id, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='The configured task model failed to generate opening questions.',
+        ) from exc
+
+    token = issue_preview_token(
+        model_id=form_data.id,
+        instruction=instruction,
+        stored_instruction=stored_system,
+        version_id=base_version,
+    )
+
+    return {
+        'preview_token': token,
+        'model_id': form_data.id,
+        'base_version': base_version,
+        'instruction_hash': instruction_hash(instruction),
+        'suggestions': suggestions,
+        'count': len(suggestions),
+    }
+
+
+@router.post('/suggestions/confirm')
+async def confirm_model_suggestions(
+    request: Request,
+    form_data: ModelSuggestionConfirmForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Persist exactly the author-selected preview suggestions.
+
+    Re-validates the preview token, current write permission and the bound
+    revision/instruction hash before writing. A stale preview (another
+    author edited the assistant) yields 409; a revoked grant yields 403.
+    """
+    try:
+        claims = read_preview_token(form_data.preview_token)
+    except SuggestionPreviewError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if claims.get('mid') != form_data.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='This preview token belongs to a different assistant.',
+        )
+
+    model = await Models.get_model_by_id(form_data.id, db=db)
+    if not model:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    # Permission is re-checked at apply time: revocation after the preview
+    # must block applying the old suggestions.
+    await require_model_write_access(model, user, db)
+
+    current_system = _model_system_prompt(model)
+
+    # Revision binding: any persisted change by another author after the
+    # preview invalidates it (the model row's version_id is the current
+    # history production version and changes on every configuration save).
+    if claims.get('ver') is not None and claims.get('ver') != model.version_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                'code': 'version_conflict',
+                'message': 'This assistant was updated by another author after the preview. Generate a new preview.',
+            },
+        )
+
+    # Instruction binding: the system instructions themselves must be unchanged.
+    if claims.get('hs') is not None and claims.get('hs') != instruction_hash(current_system):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                'code': 'instruction_changed',
+                'message': 'The system instructions were edited after this preview. Generate a new preview.',
+            },
+        )
+
+    # Re-run the safety pipeline on the selected payload (the client may echo
+    # arbitrary items); mask any credential echoes sourced from the current
+    # instructions and deduplicate against the batch and stored entries.
+    secret_values = set()
+    try:
+        from open_webui.utils.prompt_suggestions import extract_secret_values
+
+        secret_values = extract_secret_values(current_system)
+    except Exception:  # noqa: BLE001
+        secret_values = set()
+
+    try:
+        additions = sanitize_selected(form_data.selected, secret_values=secret_values)
+    except SuggestionPreviewError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if not additions:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='No valid suggestions were selected.',
+        )
+
+    merged_suggestions = merge_suggestions(
+        (model.meta.model_dump() if hasattr(model.meta, 'model_dump') else dict(model.meta or {})).get(
+            'suggestion_prompts'
+        ),
+        additions,
+    )
+
+    meta_data = model.meta.model_dump() if hasattr(model.meta, 'model_dump') else dict(model.meta or {})
+    meta_data['suggestion_prompts'] = merged_suggestions
+    params_data = (
+        model.params.model_dump() if hasattr(model.params, 'model_dump') else dict(model.params or {})
+    )
+
+    form = ModelForm(
+        id=model.id,
+        base_model_id=model.base_model_id,
+        name=model.name,
+        meta=ModelMeta.model_validate(meta_data),
+        params=ModelParams.model_validate(params_data),
+        is_active=model.is_active,
+        commit_message='Add selected opening questions from AI preview',
+    )
+
+    try:
+        updated = await Models.update_model_by_id(model.id, form, db=db, user_id=user.id)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception('confirm opening-question suggestions failed for %s', model.id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail='Could not save the selected opening questions.',
+        ) from exc
+
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    await publish_event(
+        request,
+        EVENTS.MODEL_UPDATED,
+        actor=user,
+        subject_id=updated.id,
+        data={'name': updated.name, 'suggestion_preview': True},
+    )
+
+    return {
+        'model': model_response(updated),
+        'added': additions,
+        'suggestion_prompts': merged_suggestions,
+        'count': len(merged_suggestions),
+    }
 
 
 # Get Model By Id

@@ -5205,5 +5205,21 @@
 	"YouTube": "",
 	"YouTube video player": "",
 	"Zoom in": "",
-	"Zoom out": ""
+	"Zoom out": "",
+	"Generate opening questions with AI": "Generate opening questions with AI",
+	"Suggest opening questions with AI": "Suggest opening questions with AI",
+	"Write the system instructions before generating opening questions.": "Write the system instructions before generating opening questions.",
+	"Suggest opening questions from the current system instructions using the configured task model.": "Suggest opening questions from the current system instructions using the configured task model.",
+	"Generating opening questions…": "Generating opening questions…",
+	"Something went wrong.": "Something went wrong.",
+	"AI suggestion preview": "AI suggestion preview",
+	"Review and choose the questions to add. Nothing is saved until you confirm.": "Review and choose the questions to add. Nothing is saved until you confirm.",
+	"The instructions were changed by another author or your access was revoked. Generate a new preview before applying.": "The instructions were changed by another author or your access was revoked. Generate a new preview before applying.",
+	"Select all": "Select all",
+	"Discard preview": "Discard preview",
+	"Add selected": "Add selected",
+	"Adding…": "Adding…",
+	"Selected opening questions were added to the assistant.": "Selected opening questions were added to the assistant.",
+	"Selected opening questions were added to the prompt list.": "Selected opening questions were added to the prompt list.",
+	"Select at least one opening question.": "Select at least one opening question."
 }

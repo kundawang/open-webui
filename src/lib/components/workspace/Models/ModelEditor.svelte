@@ -42,7 +42,9 @@
 		updateModelAccessGrants,
 		getModelTags,
 		type ModelHistoryEntry,
-		type ModelSnapshot
+		type ModelSnapshot,
+		type ModelSuggestionConfirmResult,
+		type PromptSuggestionItem
 	} from '$lib/apis/models';
 	import { getVoices } from '$lib/apis/audio';
 	import { uploadFile, deleteFileById } from '$lib/apis/files';
@@ -68,6 +70,7 @@
 	import LanguageModeSelect from '$lib/components/common/LanguageModeSelect.svelte';
 	import LocalizedPromptSuggestions from './LocalizedPromptSuggestions.svelte';
 	import PromptSuggestions from './PromptSuggestions.svelte';
+	import SuggestionGenerator from './SuggestionGenerator.svelte';
 	import MachineSelector from './MachineSelector.svelte';
 	import ImageModelSelector from './ImageModelSelector.svelte';
 	import VideoModelSelector from './VideoModelSelector.svelte';
@@ -235,7 +238,7 @@
 			subagents: undefined as { model_ids: string[] } | undefined,
 			description: '',
 			i18n: {} as Record<string, Record<string, any>>,
-			suggestion_prompts: null,
+			suggestion_prompts: null as PromptSuggestionItem[] | null,
 			tags: []
 		},
 		params: {
@@ -839,6 +842,54 @@
 			models.set(await getModels(localStorage.token));
 		} catch (error) {
 			toast.error(`${error}`);
+		}
+	};
+
+	// AI opening-question preview — create-draft path: the author's explicit
+	// picks are appended into the local suggestion list and persist with the
+	// new assistant when the form is saved. Nothing is written on generation.
+	const suggestionKey = (item: PromptSuggestionItem | Record<string, unknown> | null | undefined) =>
+		String((item as { content?: unknown } | null | undefined)?.content ?? '')
+			.normalize('NFKC')
+			.replace(/\s+/g, ' ')
+			.trim()
+			.toLowerCase();
+
+	const applyLocalSuggestions = (items: PromptSuggestionItem[]) => {
+		const existing = Array.isArray(info.meta.suggestion_prompts)
+			? (info.meta.suggestion_prompts as PromptSuggestionItem[])
+			: [];
+		const seen = new Set(existing.map(suggestionKey));
+		const merged: PromptSuggestionItem[] = [...existing];
+		for (const item of items ?? []) {
+			const title = Array.isArray(item.title)
+				? [String(item.title[0] ?? ''), String(item.title[1] ?? '')]
+				: [typeof item.title === 'string' ? item.title : '', ''];
+			const normalized: PromptSuggestionItem = { content: String(item.content ?? '').trim(), title };
+			if (!normalized.content) continue;
+			const key = suggestionKey(normalized);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			merged.push(normalized);
+		}
+		info.meta.suggestion_prompts = merged;
+		info = info;
+	};
+
+	// AI opening-question preview — edit path: /suggestions/confirm already
+	// applied the picks under the revision/permission guard and merged them
+	// server-side. Sync only the suggestion state + version markers so unsaved
+	// edits elsewhere in the form are not discarded by a full reload.
+	const handleServerSuggestionsApplied = (result: ModelSuggestionConfirmResult) => {
+		if (result?.suggestion_prompts) {
+			info.meta.suggestion_prompts = structuredClone(result.suggestion_prompts);
+			info = info;
+		}
+		if (model && result?.model) {
+			const serverModel = result.model as Record<string, unknown>;
+			model.version_id = (serverModel.version_id as string | null) ?? model.version_id;
+			model.updated_at = (serverModel.updated_at as number) ?? model.updated_at;
+			if (serverModel.meta) model.meta = structuredClone(serverModel.meta);
 		}
 	};
 
@@ -1773,6 +1824,17 @@
 													}}>{$i18n.t('Customize')}</button
 												>
 											</div>
+										{/if}
+
+										{#if !editingLocale}
+											<SuggestionGenerator
+												modelId={edit && model?.id ? model.id : null}
+												systemPrompt={system}
+												contextName={name}
+												disabled={readOnly}
+												onLocalApply={applyLocalSuggestions}
+												onServerApplied={handleServerSuggestionsApplied}
+											/>
 										{/if}
 									</ModelSettingsSection>
 								</section>
