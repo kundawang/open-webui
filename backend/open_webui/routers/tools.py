@@ -272,7 +272,7 @@ async def get_tool_specs(request: Request, id: str, user=Depends(get_verified_us
             result = await connect_mcp_server(request, id.removeprefix('server:mcp:'), user, {})
             if result is None:
                 raise HTTPException(status_code=404, detail='Tool not found')
-            client, specs = result
+            client, specs, _connection = result
             try:
                 return {'specs': [{'name': spec['name'], 'description': spec.get('description', '')} for spec in specs]}
             finally:
@@ -331,10 +331,10 @@ async def mcp_app_rpc(request: Request, id: str, form_data: MCPAppRPCForm, user=
 
     try:
         async with asyncio.timeout(60):
-            connection = await connect_mcp_server(request, server_id, user, {})
-            if connection is None:
+            mcp_result = await connect_mcp_server(request, server_id, user, {})
+            if mcp_result is None:
                 raise HTTPException(status_code=404, detail='Tool not found')
-            client, _ = connection
+            client, _specs, _connection = mcp_result
             try:
                 origin = client.tool_definitions.get(form_data.tool_name)
                 if not origin or not ui_resource_uri(origin) or not tool_visible_to(origin, 'model'):

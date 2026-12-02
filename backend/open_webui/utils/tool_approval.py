@@ -1,17 +1,20 @@
+import logging
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from open_webui.utils.machines import machine_id_of
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.users import Users
 from open_webui.socket.main import get_event_emitter
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.machines import machine_id_of
+
+log = logging.getLogger(__name__)
 
 
 class ResolveToolCallForm(BaseModel):
@@ -19,6 +22,37 @@ class ResolveToolCallForm(BaseModel):
     action: Literal['approve', 'reject', 'answer']
     answers: Any | None = None
     timed_out: bool = False
+    # When the user approves an MCP read-only call with "always allow for
+    # this App + Connection", persist a revocable read-only consent grant.
+    remember_readonly_grant: bool = False
+
+
+async def remember_mcp_readonly_grant(
+    request: Request | None,
+    user,
+    function_call: dict,
+) -> None:
+    """Create the scoped read-only grant requested alongside an approval.
+
+    The inventory snapshot is fetched live from the MCP connection by the
+    consent service; client-supplied tool lists are never trusted.  Failures
+    are logged but must not undo the one-off approval the user just gave.
+    """
+    target = function_call.get('mcp_target')
+    if not isinstance(target, dict) or not target.get('server_id') or request is None:
+        return
+    try:
+        from open_webui.utils.mcp_consent_service import grant_readonly_for_server
+
+        await grant_readonly_for_server(
+            request,
+            user,
+            str(target['server_id']),
+            app_id=target.get('app_id'),
+            connection_id=target.get('connection_id'),
+        )
+    except Exception:
+        log.exception('Failed to remember MCP read-only consent grant for call %s', function_call.get('call_id'))
 
 
 def pending_tool_calls(output):
@@ -71,6 +105,7 @@ async def resolve_tool_call_output(
     form_data: ResolveToolCallForm,
     user,
     db: AsyncSession | None = None,
+    request: Request | None = None,
 ) -> dict:
     chat = await Chats.get_accessible_chat_by_id(chat_id, user, db=db, permission='write')
     if not chat:
@@ -148,6 +183,8 @@ async def resolve_tool_call_output(
                 )
             function_call['status'] = 'queued'
             function_call['approved'] = True
+            if form_data.remember_readonly_grant:
+                await remember_mcp_readonly_grant(request, user, function_call)
         elif form_data.action == 'reject':
             function_call['status'] = 'rejected'
             output.append(

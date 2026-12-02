@@ -208,8 +208,13 @@ async def connect_mcp_server(
     server_id: str,
     user,
     extra_params: dict,
-) -> tuple[MCPClient, list[dict]] | None:
-    """Resolve an MCP server connection, authenticate, and return (client, tool_specs).
+) -> tuple[MCPClient, list[dict], dict] | None:
+    """Resolve an MCP server connection, authenticate, and return
+    ``(client, tool_specs, connection)``.
+
+    The returned connection dict is the resolved ``tool_server.connections``
+    entry (or the Tether synthetic connection) and is used to scope per-App /
+    per-Connection consent grants.
 
     Returns None if the server is not found or access is denied.
     """
@@ -291,7 +296,7 @@ async def connect_mcp_server(
                 for name, tool in client.tool_definitions.items()
                 if is_string_allowed(name, function_name_filter_list)
             }
-        return client, tool_specs
+        return client, tool_specs, mcp_server_connection
     except BaseException:
         await client.disconnect()
         raise

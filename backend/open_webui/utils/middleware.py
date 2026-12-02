@@ -169,6 +169,11 @@ from open_webui.utils.machines import (
     save_tool_result_to_machine,
     upload_files_to_machine,
 )
+from open_webui.utils.mcp_consent_service import (
+    evaluate_and_audit_mcp_consent,
+    mcp_connection_identity,
+    peek_mcp_consent,
+)
 from open_webui.utils.tool_approval import complete_tool_call, pending_tool_calls
 from open_webui.utils.tool_permissions import (
     ToolApprovalRequired,
@@ -2752,8 +2757,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         if result is None:
                             continue
 
-                        client, tool_specs = result
+                        client, tool_specs, mcp_connection = result
                         mcp_clients[server_id] = client
+
+                        consent_app_id, consent_connection_id = mcp_connection_identity(
+                            mcp_connection or {}, server_id
+                        )
 
                         if client.instructions:
                             form_data['messages'] = add_or_update_system_message(
@@ -2785,6 +2794,14 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                                 'callable': tool_function,
                                 'type': 'mcp',
                                 'client': client,
+                                # Consent boundary for the revocable read-only
+                                # grant gate: exact App x Connection x tool.
+                                'mcp': {
+                                    'server_id': server_id,
+                                    'app_id': consent_app_id,
+                                    'connection_id': consent_connection_id,
+                                    'tool_name': tool_spec['name'],
+                                },
                             }
                     except Exception:
                         log.exception("Failed to connect to MCP server '%s'", server_id)
@@ -3249,7 +3266,20 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
     if tool_type != 'mcp':
         allowed_params = tool.get('spec', {}).get('parameters', {}).get('properties', {})
         params = {key: value for key, value in params.items() if key in allowed_params}
-    requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
+    consent_decision = None
+    if tool_type == 'mcp' and tool:
+        # Live per-App/Connection grant check: current tool, parameter risk
+        # and session ownership.  A matching revocable read-only grant skips
+        # the confirmation; anything else falls through to the legacy gate.
+        consent_decision = await evaluate_and_audit_mcp_consent(
+            metadata=metadata, tool=tool, params=params
+        )
+        if consent_decision is not None:
+            tool_call['mcp_consent'] = consent_decision.to_dict()
+    if consent_decision is not None and consent_decision.allowed:
+        requires_approval = False
+    else:
+        requires_approval = await requires_tool_approval(form_data, metadata, tool_call, tool, params)
     if (
         requires_approval
         and is_saved_chat_id(metadata.get('chat_id'))
@@ -3344,6 +3374,31 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             )
     normalize_messages_for_model(form_data)
 
+    # Pre-compute live consent decisions for pending MCP calls so a valid
+    # revocable read-only grant resumes them without another dialog.  Each
+    # execution still re-evaluates live inside execute_tool_call, so a revoke
+    # landing mid-resume takes effect on that call.
+    consent_by_call_id: dict[str, Any] = {}
+    for entry in pending_tool_calls(output):
+        if entry.get('type') != 'function_call' or entry.get('name') == 'ask_user':
+            continue
+        entry_tool = metadata.get('tools', {}).get(entry.get('name', ''))
+        if not (entry_tool and entry_tool.get('mcp')):
+            continue
+        try:
+            entry_params = JSONCodec.loads(entry.get('arguments') or '{}')
+        except Exception:
+            entry_params = {}
+        decision = await peek_mcp_consent(metadata=metadata, tool=entry_tool, params=entry_params)
+        entry_call_id = entry.get('call_id') or entry.get('id')
+        if entry_call_id and decision is not None:
+            consent_by_call_id[entry_call_id] = decision
+
+    def _consent_allows(entry: dict) -> bool:
+        call_id = entry.get('call_id') or entry.get('id')
+        decision = consent_by_call_id.get(call_id) if call_id else None
+        return decision is not None and decision.allowed
+
     while True:
         async with Chats.edit_message_output(chat_id, message_id) as saved:
             if not saved:
@@ -3360,6 +3415,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                     and (
                         entry.get('approved') is True
                         or metadata.get('params', {}).get('tool_approval_mode') in {'full', 'auto'}
+                        or _consent_allows(entry)
                     )
                 ),
                 None,
@@ -3470,7 +3526,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             message['output'] = output
             return False
         if metadata.get('params', {}).get('tool_approval_mode') not in {'full', 'auto'} and not any(
-            entry.get('approved') is True for entry in pending
+            entry.get('approved') is True or _consent_allows(entry) for entry in pending
         ):
             return True
 
@@ -5942,6 +5998,10 @@ async def streaming_chat_response_handler(response, ctx):
                             status='failed' if error else item.get('status', 'in_progress'),
                         )
                         tool = metadata.get('tools', {}).get(item['name'])
+                        if tool and tool.get('mcp'):
+                            # Persist the App/Connection/tool boundary so the
+                            # resolve endpoint can create a remembered grant.
+                            item['mcp_target'] = tool['mcp']
                         error = error or (
                             prepare_tool_call(
                                 item,
@@ -6012,22 +6072,51 @@ async def streaming_chat_response_handler(response, ctx):
                         and is_saved_chat_id(metadata.get('chat_id'))
                         and metadata.get('message_id')
                     ):
-                        await pause_for_tool_approval(
-                            metadata['chat_id'],
-                            metadata['message_id'],
-                            full_output(),
-                            form_data,
-                            metadata,
+                        # Revocable read-only grants can auto-cover a batch:
+                        # live-check every MCP call against the current tool
+                        # inventory, parameter risk and session ownership.
+                        # Non-MCP calls and any ungated/uncertain call still
+                        # pause the whole batch for the normal confirmation UI.
+                        consent_by_call: dict[str, Any] = {}
+                        for provider_call in response_tool_calls:
+                            call_id = provider_call.get('id') or provider_call.get('call_id')
+                            saved_item = output_by_call_id.get(call_id) if call_id else None
+                            call_name = (saved_item or {}).get('name') or provider_call.get(
+                                'function', {}
+                            ).get('name', '')
+                            call_tool = metadata.get('tools', {}).get(call_name)
+                            if saved_item is not None and call_tool is not None and call_id:
+                                try:
+                                    call_params = JSONCodec.loads(saved_item.get('arguments') or '{}')
+                                except Exception:
+                                    call_params = {}
+                                decision = await peek_mcp_consent(
+                                    metadata=metadata, tool=call_tool, params=call_params
+                                )
+                                consent_by_call[call_id] = decision
+                                if decision is not None:
+                                    saved_item['mcp_consent'] = decision.to_dict()
+                        all_consented = len(consent_by_call) == len(response_tool_calls) and all(
+                            decision is not None and decision.allowed
+                            for decision in consent_by_call.values()
                         )
-                        await event_emitter(
-                            {
-                                'type': 'chat:completion',
-                                'data': {
-                                    'output': full_output(),
-                                },
-                            }
-                        )
-                        return
+                        if not all_consented:
+                            await pause_for_tool_approval(
+                                metadata['chat_id'],
+                                metadata['message_id'],
+                                full_output(),
+                                form_data,
+                                metadata,
+                            )
+                            await event_emitter(
+                                {
+                                    'type': 'chat:completion',
+                                    'data': {
+                                        'output': full_output(),
+                                    },
+                                }
+                            )
+                            return
 
                     await emit_output()
 

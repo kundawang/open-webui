@@ -169,6 +169,7 @@ from open_webui.routers import (
     images,
     knowledge,
     machines,
+    mcp_consents,
     memories,
     mfa,
     models,
@@ -856,6 +857,7 @@ app.include_router(notifications.router, prefix='/api/v1/notifications', tags=['
 app.include_router(knowledge.router, prefix='/api/v1/knowledge', tags=['knowledge'])
 app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
 app.include_router(tools.router, prefix='/api/v1/tools', tags=['tools'])
+app.include_router(mcp_consents.router, prefix='/api/v1/mcp/consents', tags=['mcp-consents'])
 app.include_router(skills.router, prefix='/api/v1/skills', tags=['skills'])
 
 app.include_router(memories.router, prefix='/api/v1/memories', tags=['memories'])
@@ -2029,7 +2031,9 @@ async def resolve_chat_message_tool_call(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    resolution = await resolve_tool_call_output(id, message_id, form_data, user, db=db)
+    resolution = await resolve_tool_call_output(
+        id, message_id, form_data, user, db=db, request=request
+    )
     if resolution['resume'] is None:
         return {'status': True, 'chat_id': id, 'message_id': message_id, 'task_ids': []}
     request.state.tool_approval_resume = (id, message_id, resolution['resume'])

@@ -1445,7 +1445,13 @@ export const resolveChatMessageToolCall = async (
 	messageId: string,
 	callId: string,
 	action: 'approve' | 'reject' | 'answer',
-	options: { answers?: unknown; timed_out?: boolean } = {}
+	options: {
+		answers?: unknown;
+		timed_out?: boolean;
+		// When approving an MCP read-only call, persist a revocable grant for
+		// the exact user x App x Connection scope.
+		remember_readonly_grant?: boolean;
+	} = {}
 ) => {
 	let error = null;
 
