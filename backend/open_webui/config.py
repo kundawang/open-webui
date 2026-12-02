@@ -2243,6 +2243,12 @@ TASK_MODEL = os.getenv('TASK_MODEL', '')
 
 TASK_MODEL_EXTERNAL = os.getenv('TASK_MODEL_EXTERNAL', '')
 
+# Per-task model overrides. Empty means "not configured": the task inherits
+# the legacy global task model above, and ultimately the current chat model.
+TITLE_TASK_MODEL = os.getenv('TITLE_TASK_MODEL', '')
+RETRIEVAL_QUERY_TASK_MODEL = os.getenv('RETRIEVAL_QUERY_TASK_MODEL', '')
+SEARCH_QUERY_TASK_MODEL = os.getenv('SEARCH_QUERY_TASK_MODEL', '')
+
 try:
     task_model_params = JSONCodec.loads(os.getenv('TASK_MODEL_PARAMS', '{}'))
 except Exception as e:
@@ -3302,6 +3308,9 @@ DEFAULT_CONFIG = {
     'task.model.default': TASK_MODEL,
     'task.model.external': TASK_MODEL_EXTERNAL,
     'task.model.params': TASK_MODEL_PARAMS,
+    'task.model.title': TITLE_TASK_MODEL,
+    'task.model.retrieval_query': RETRIEVAL_QUERY_TASK_MODEL,
+    'task.model.search_query': SEARCH_QUERY_TASK_MODEL,
     'chat.context_compaction.model': CONTEXT_COMPACTION_MODEL,
     'chat.context_compaction.enable': ENABLE_CONTEXT_COMPACTION,
     'chat.context_compaction.token_threshold': CONTEXT_COMPACTION_TOKEN_THRESHOLD,

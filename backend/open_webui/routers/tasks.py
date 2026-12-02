@@ -21,16 +21,17 @@ from open_webui.models.config import Config
 from open_webui.routers.pipelines import process_pipeline_inlet_filter
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.chat import generate_chat_completion
-from open_webui.utils.models import add_tether_model
+from open_webui.utils.models import add_tether_model, check_model_access
 from open_webui.utils.payload import apply_params_to_form_data
 from open_webui.utils.task import (
+    TASK_MODEL_ALL_CONFIG_KEYS,
     autocomplete_generation_template,
     emoji_generation_template,
     follow_up_generation_template,
-    get_task_model_id,
     image_prompt_generation_template,
     moa_response_generation_template,
     query_generation_template,
+    resolve_task_model_id,
     tags_generation_template,
     title_generation_template,
 )
@@ -44,6 +45,9 @@ TASK_CONFIG_KEYS = {
     'TASK_MODEL': 'task.model.default',
     'TASK_MODEL_EXTERNAL': 'task.model.external',
     'TASK_MODEL_PARAMS': 'task.model.params',
+    'TITLE_TASK_MODEL': 'task.model.title',
+    'RETRIEVAL_QUERY_TASK_MODEL': 'task.model.retrieval_query',
+    'SEARCH_QUERY_TASK_MODEL': 'task.model.search_query',
     'TITLE_GENERATION_PROMPT_TEMPLATE': 'task.title.prompt_template',
     'IMAGE_PROMPT_GENERATION_PROMPT_TEMPLATE': 'task.image.prompt_template',
     'ENABLE_AUTOCOMPLETE_GENERATION': 'task.autocomplete.enable',
@@ -79,24 +83,30 @@ def apply_task_model_params(payload: dict, models: dict, task_model_id: str, par
     return apply_params_to_form_data(payload, model, params or None)
 
 
-async def get_task_model_generation_config(default_model_id: str, models) -> tuple[str, dict]:
+async def get_task_model_generation_config(
+    task: str, default_model_id: str, models, user
+) -> tuple[str, dict, list[dict]]:
     config = await Config.get_many(
-        'task.model.default',
-        'task.model.external',
+        *TASK_MODEL_ALL_CONFIG_KEYS,
         'task.model.params',
     )
     params = config.get('task.model.params') or {}
     if not isinstance(params, dict):
         params = {}
 
+    task_model_id, fallbacks = await resolve_task_model_id(
+        task,
+        default_model_id,
+        config,
+        models,
+        user,
+        access_check=check_model_access,
+    )
+
     return (
-        get_task_model_id(
-            default_model_id,
-            config.get('task.model.default'),
-            config.get('task.model.external'),
-            models,
-        ),
+        task_model_id,
         {key: value for key, value in params.items() if value is not None and value != ''},
+        fallbacks,
     )
 
 
@@ -112,6 +122,9 @@ class TaskConfigForm(BaseModel):
     TASK_MODEL: Optional[str]
     TASK_MODEL_EXTERNAL: Optional[str]
     TASK_MODEL_PARAMS: dict | None = None
+    TITLE_TASK_MODEL: Optional[str] = ''
+    RETRIEVAL_QUERY_TASK_MODEL: Optional[str] = ''
+    SEARCH_QUERY_TASK_MODEL: Optional[str] = ''
     ENABLE_TITLE_GENERATION: bool
     TITLE_GENERATION_PROMPT_TEMPLATE: str
     IMAGE_PROMPT_GENERATION_PROMPT_TEMPLATE: str
@@ -135,6 +148,24 @@ async def update_task_config(request: Request, form_data: TaskConfigForm, user=D
     data = form_data.model_dump()
     if data['AUTOCOMPLETE_GENERATION_INPUT_MAX_LENGTH'] is None:
         data['AUTOCOMPLETE_GENERATION_INPUT_MAX_LENGTH'] = AUTOCOMPLETE_GENERATION_INPUT_MAX_LENGTH
+
+    # An admin-configured task model has to be a registered model. Per-user
+    # access is still re-checked on every call, since grants may change later.
+    task_model_fields = (
+        'TASK_MODEL',
+        'TASK_MODEL_EXTERNAL',
+        'TITLE_TASK_MODEL',
+        'RETRIEVAL_QUERY_TASK_MODEL',
+        'SEARCH_QUERY_TASK_MODEL',
+    )
+    for field in task_model_fields:
+        model_id = data.get(field) or ''
+        if model_id and model_id not in request.app.state.MODELS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
+            )
+
     await Config.upsert(config_updates(data, TASK_CONFIG_KEYS))
     return await get_config_values(TASK_CONFIG_KEYS)
 
@@ -161,7 +192,9 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, task_model_fallbacks = await get_task_model_generation_config(
+        'title', model_id, models, user
+    )
     if task_model_id not in models or task_model_id.startswith('agent:'):
         return JSONResponse(content={'detail': 'No task model configured for agent chat titles'})
 
@@ -186,6 +219,7 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
             'task': str(TASKS.TITLE_GENERATION),
             'task_body': form_data,
+            'task_model_fallbacks': task_model_fallbacks,
             'chat_id': form_data.get('chat_id', None),
         },
     }
@@ -225,7 +259,9 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, task_model_fallbacks = await get_task_model_generation_config(
+        'follow_up', model_id, models, user
+    )
 
     log.debug('generating chat title using model %s for user %s ', task_model_id, user.email)
 
@@ -247,6 +283,7 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
             'task': str(TASKS.FOLLOW_UP_GENERATION),
             'task_body': form_data,
+            'task_model_fallbacks': task_model_fallbacks,
             'chat_id': form_data.get('chat_id', None),
         },
     }
@@ -286,7 +323,9 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, task_model_fallbacks = await get_task_model_generation_config(
+        'tags', model_id, models, user
+    )
 
     log.debug('generating chat tags using model %s for user %s ', task_model_id, user.email)
 
@@ -306,6 +345,7 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
             'task': str(TASKS.TAGS_GENERATION),
             'task_body': form_data,
+            'task_model_fallbacks': task_model_fallbacks,
             'chat_id': form_data.get('chat_id', None),
         },
     }
@@ -339,7 +379,9 @@ async def generate_image_prompt(request: Request, form_data: dict, user=Depends(
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, task_model_fallbacks = await get_task_model_generation_config(
+        'image_prompt', model_id, models, user
+    )
 
     log.debug('generating image prompt using model %s for user %s ', task_model_id, user.email)
 
@@ -359,6 +401,7 @@ async def generate_image_prompt(request: Request, form_data: dict, user=Depends(
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
             'task': str(TASKS.IMAGE_PROMPT_GENERATION),
             'task_body': form_data,
+            'task_model_fallbacks': task_model_fallbacks,
             'chat_id': form_data.get('chat_id', None),
         },
     }
@@ -410,7 +453,12 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, task_model_fallbacks = await get_task_model_generation_config(
+        'search_query' if type == 'web_search' else 'retrieval_query',
+        model_id,
+        models,
+        user,
+    )
 
     log.debug('generating %s queries using model %s for user %s', type, task_model_id, user.email)
 
@@ -430,6 +478,7 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
             'task': str(TASKS.QUERY_GENERATION),
             'task_body': form_data,
+            'task_model_fallbacks': task_model_fallbacks,
             'chat_id': form_data.get('chat_id', None),
         },
     }
@@ -480,7 +529,9 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, task_model_fallbacks = await get_task_model_generation_config(
+        'autocomplete', model_id, models, user
+    )
     if task_model_id not in models or task_model_id.startswith('agent:'):
         return JSONResponse(content={'detail': 'No task model configured for agent autocompletion'})
 
@@ -502,6 +553,7 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
             'task': str(TASKS.AUTOCOMPLETE_GENERATION),
             'task_body': form_data,
+            'task_model_fallbacks': task_model_fallbacks,
             'chat_id': form_data.get('chat_id', None),
         },
     }
@@ -535,7 +587,9 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, _ = await get_task_model_generation_config(model_id, models)
+    task_model_id, _, task_model_fallbacks = await get_task_model_generation_config(
+        'emoji', model_id, models, user
+    )
 
     log.debug('generating emoji using model %s for user %s ', task_model_id, user.email)
 
@@ -551,6 +605,7 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
             **(request.state.metadata if hasattr(request.state, 'metadata') else {}),
             'task': str(TASKS.EMOJI_GENERATION),
             'task_body': form_data,
+            'task_model_fallbacks': task_model_fallbacks,
             'chat_id': form_data.get('chat_id', None),
         },
     }

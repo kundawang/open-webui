@@ -159,9 +159,9 @@ from open_webui.utils.skills import (
     strip_skill_mentions,
 )
 from open_webui.utils.task import (
-    get_task_model_id,
     parse_follow_ups,
     rag_template,
+    resolve_task_model_id,
     tools_function_calling_generation_template,
 )
 from open_webui.utils.machines import (
@@ -1077,7 +1077,7 @@ async def chat_completion_tools_handler(
             content = response['choices'][0]['message']['content']
         return content
 
-    def get_tools_function_calling_payload(messages, task_model_id, content):
+    def get_tools_function_calling_payload(messages, task_model_id, content, task_model_fallbacks):
         user_message = get_last_user_message(messages)
 
         if user_message and messages and messages[-1]['role'] == 'user':
@@ -1098,7 +1098,10 @@ async def chat_completion_tools_handler(
                 {'role': 'user', 'content': prompt},
             ],
             'stream': False,
-            'metadata': {'task': str(TASKS.FUNCTION_CALLING)},
+            'metadata': {
+                'task': str(TASKS.FUNCTION_CALLING),
+                'task_model_fallbacks': task_model_fallbacks,
+            },
         }
 
     event_caller = extra_params['__event_call__']
@@ -1109,13 +1112,18 @@ async def chat_completion_tools_handler(
     task_config = await Config.get_many(
         'task.model.default',
         'task.model.external',
+        'task.model.title',
+        'task.model.retrieval_query',
+        'task.model.search_query',
         'task.tools.prompt_template',
     )
-    task_model_id = get_task_model_id(
+    task_model_id, task_model_fallbacks = await resolve_task_model_id(
+        'function_calling',
         body['model'],
-        task_config.get('task.model.default'),
-        task_config.get('task.model.external'),
+        task_config,
         models,
+        user,
+        access_check=check_model_access,
     )
 
     skip_files = False
@@ -1131,7 +1139,9 @@ async def chat_completion_tools_handler(
         template = DEFAULT_TOOLS_FUNCTION_CALLING_PROMPT_TEMPLATE
 
     tools_function_calling_prompt = tools_function_calling_generation_template(template, tools_specs)
-    payload = get_tools_function_calling_payload(body['messages'], task_model_id, tools_function_calling_prompt)
+    payload = get_tools_function_calling_payload(
+        body['messages'], task_model_id, tools_function_calling_prompt, task_model_fallbacks
+    )
 
     try:
         response = await generate_chat_completion(request, form_data=payload, user=user)
@@ -2329,11 +2339,20 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     models = await add_tether_model(request, user, form_data.get('model'))
 
-    task_model_id = get_task_model_id(
+    task_config = await Config.get_many(
+        'task.model.default',
+        'task.model.external',
+        'task.model.title',
+        'task.model.retrieval_query',
+        'task.model.search_query',
+    )
+    task_model_id, _task_model_fallbacks = await resolve_task_model_id(
+        'function_calling',
         form_data['model'],
-        await Config.get('task.model.default'),
-        await Config.get('task.model.external'),
+        task_config,
         models,
+        user,
+        access_check=check_model_access,
     )
 
     events = []

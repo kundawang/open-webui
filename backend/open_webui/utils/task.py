@@ -2,6 +2,7 @@ import logging
 import math
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, Optional
 
@@ -10,6 +11,34 @@ from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_content_from_message, get_last_user_message, get_messages_content
 
 log = logging.getLogger(__name__)
+
+# Per-task model override config keys. An empty value (or an absent row)
+# means the task inherits the legacy global task model selection.
+TASK_MODEL_CONFIG_KEYS = {
+    'title': 'task.model.title',
+    'retrieval_query': 'task.model.retrieval_query',
+    'search_query': 'task.model.search_query',
+}
+LEGACY_TASK_MODEL_KEYS = ('task.model.default', 'task.model.external')
+# Config rows fetched together by every task-model resolution path.
+TASK_MODEL_ALL_CONFIG_KEYS = (*TASK_MODEL_CONFIG_KEYS.values(), *LEGACY_TASK_MODEL_KEYS)
+
+
+def _legacy_task_model_id(
+    default_model_id: str, task_model: Optional[str], task_model_external: Optional[str], models
+) -> str:
+    """The pre-per-task routing rule: local chats use the local task model,
+    external chats the external one; both fall back to the chat model."""
+    task_model_id = default_model_id
+    # Use an available task model override for the local or external connection.
+    if models.get(task_model_id, {}).get('connection_type') == 'local':
+        if task_model and task_model in models:
+            task_model_id = task_model
+    else:
+        if task_model_external and task_model_external in models:
+            task_model_id = task_model_external
+
+    return task_model_id
 
 
 # Let the right tool be given for the work at hand,
@@ -25,16 +54,116 @@ def get_task_model_id(default_model_id: str, task_model: str, task_model_externa
             ),
             default_model_id,
         )
-    task_model_id = default_model_id
-    # Use an available task model override for the local or external connection.
-    if models.get(task_model_id, {}).get('connection_type') == 'local':
-        if task_model and task_model in models:
-            task_model_id = task_model
-    else:
-        if task_model_external and task_model_external in models:
-            task_model_id = task_model_external
+    return _legacy_task_model_id(default_model_id, task_model, task_model_external, models)
 
-    return task_model_id
+
+def _resolve_task_model_candidates(
+    task: str,
+    default_model_id: str,
+    config: dict,
+    models,
+) -> list[str]:
+    """Ordered, de-duplicated candidate model ids for a background task.
+
+    Resolution order, first available wins:
+      1. The task-specific override, when the admin configured one.
+      2. The legacy global task model (local/external, chosen by the chat
+         model's connection type), preserving pre-upgrade behavior.
+      3. The current chat model ("follow the conversation").
+    An empty override means "not configured", so unset per-task rows inherit
+    the old global default instead of silently forcing the chat model.
+    """
+    candidates: list[str] = []
+
+    def add(model_id: Optional[str]) -> None:
+        if model_id and model_id not in candidates:
+            candidates.append(model_id)
+
+    # Tasks without a per-task override config (tags, follow-ups, ...) keep
+    # the legacy global routing verbatim.
+    override = config.get(TASK_MODEL_CONFIG_KEYS[task]) if task in TASK_MODEL_CONFIG_KEYS else None
+    if override:
+        add(override)
+
+    if default_model_id.startswith('agent:'):
+        # Agent sessions cannot serve ordinary completion requests: only the
+        # global task models are eligible, never the agent chat model itself.
+        add(config.get('task.model.external'))
+        add(config.get('task.model.default'))
+        add(default_model_id)
+        return candidates
+
+    # The legacy rule picks one global task model by the chat model's
+    # connection type. Add the raw configured id even when it is no longer
+    # registered so its skip is recorded as an explicit fallback step before
+    # the chat model takes over.
+    if models.get(default_model_id, {}).get('connection_type') == 'local':
+        add(config.get('task.model.default'))
+    else:
+        add(config.get('task.model.external'))
+    add(default_model_id)
+    return candidates
+
+
+async def resolve_task_model_id(
+    task: str,
+    default_model_id: str,
+    config: dict,
+    models,
+    user,
+    access_check: Optional[Callable[..., Awaitable[None]]] = None,
+) -> tuple[str, list[dict]]:
+    """Pick the model id to run a task with and report every fallback taken.
+
+    Every candidate is validated against the caller's own access before use:
+    a model the caller cannot use (deleted, unregistered, or shared with
+    other users only) is skipped and the next candidate is tried. Because the
+    request is dispatched through the caller's session, a model they cannot
+    reach is never invoked, so another user's provider credentials can never
+    ride along on the call.
+
+    Returns ``(model_id, fallbacks)`` where each fallback entry is
+    ``{'model_id', 'reason'}`` for audit logging.
+    """
+    candidates = _resolve_task_model_candidates(task, default_model_id, config, models)
+    fallbacks: list[dict] = []
+
+    for model_id in candidates:
+        model = models.get(model_id)
+        if model is None or model_id.startswith('agent:'):
+            reason = 'agent_model_unavailable' if model_id.startswith('agent:') else 'model_unavailable'
+            fallbacks.append({'model_id': model_id, 'reason': reason})
+            continue
+
+        if access_check is not None and user is not None and getattr(user, 'role', None) == 'user':
+            try:
+                await access_check(user, model)
+            except Exception:
+                fallbacks.append({'model_id': model_id, 'reason': 'access_denied'})
+                continue
+
+        if fallbacks:
+            log.info(
+                'task %s for user %s fell back to model %s: %s',
+                task,
+                getattr(user, 'id', 'unknown'),
+                model_id,
+                fallbacks,
+            )
+        return model_id, fallbacks
+
+    # No usable candidate. Fall back to the current chat model, matching the
+    # legacy guarantee that an unregistered/inaccessible override never
+    # replaces the active conversation model (which every caller has already
+    # validated). The full fallback trail is returned for the audit log.
+    log.warning(
+        'task %s for user %s had no usable model among %s; retaining chat model %s',
+        task,
+        getattr(user, 'id', 'unknown'),
+        candidates,
+        default_model_id,
+    )
+    return default_model_id, fallbacks
 
 
 def prompt_variables_template(template: str, variables: dict[str, str]) -> str:

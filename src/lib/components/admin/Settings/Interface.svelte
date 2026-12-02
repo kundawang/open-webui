@@ -32,6 +32,9 @@
 		TASK_MODEL: '',
 		TASK_MODEL_EXTERNAL: '',
 		TASK_MODEL_PARAMS: {},
+		TITLE_TASK_MODEL: '',
+		RETRIEVAL_QUERY_TASK_MODEL: '',
+		SEARCH_QUERY_TASK_MODEL: '',
 		ENABLE_TITLE_GENERATION: true,
 		TITLE_GENERATION_PROMPT_TEMPLATE: '',
 		ENABLE_FOLLOW_UP_GENERATION: true,
@@ -119,6 +122,9 @@
 		TASK_MODEL: $i18n.t('settings.admin.interface.localTaskModel.label'),
 		TASK_MODEL_EXTERNAL: $i18n.t('settings.admin.interface.externalTaskModel.label'),
 		TASK_MODEL_PARAMS: $i18n.t('settings.admin.interface.taskModelParameters.label'),
+		TITLE_TASK_MODEL: $i18n.t('settings.admin.interface.titleTaskModel.label'),
+		RETRIEVAL_QUERY_TASK_MODEL: $i18n.t('settings.admin.interface.retrievalQueryTaskModel.label'),
+		SEARCH_QUERY_TASK_MODEL: $i18n.t('settings.admin.interface.searchQueryTaskModel.label'),
 		ENABLE_CONTEXT_COMPACTION: $i18n.t('settings.admin.interface.contextCompaction.label'),
 		CONTEXT_COMPACTION_MODEL: $i18n.t('settings.admin.interface.contextCompactionModel.label'),
 		CONTEXT_COMPACTION_TOKEN_THRESHOLD: $i18n.t('settings.admin.interface.tokenThreshold.label'),
@@ -421,6 +427,100 @@
 								{/each}
 							</SettingsSelect>
 						</AdminSettingField>
+					</div>
+
+					<div class="mt-2.5">
+						<div class="mb-2">
+							<div class="text-xs text-base-600 dark:text-base-400">
+								{$i18n.t('settings.admin.interface.perTaskModel.label')}
+							</div>
+							<div class="mt-1.5 text-[0.6875rem] text-base-400 dark:text-base-600">
+								{$i18n.t('settings.admin.interface.perTaskModel.description')}
+							</div>
+						</div>
+
+						<div class="grid w-full grid-cols-1 gap-2.5 sm:grid-cols-3">
+							<AdminSettingField
+								label={$i18n.t('settings.admin.interface.titleTaskModel.label')}
+								forId="title-task-model"
+							>
+								<SettingsSelect
+									id="title-task-model"
+									bind:value={taskConfig.TITLE_TASK_MODEL}
+									className="w-full"
+									placeholder={$i18n.t('Select a model')}
+									on:change={() => {
+										taskConfig.TITLE_TASK_MODEL = normalizeModelSelection(
+											taskConfig.TITLE_TASK_MODEL
+										);
+									}}
+								>
+									<option value="" selected
+										>{$i18n.t('settings.admin.interface.inheritTaskModel.label')}</option
+									>
+									{#each modelOptions as model}
+										<option value={model.id} class="bg-base-100 dark:bg-base-700">
+											{model.name}
+											{model?.connection_type === 'local' ? `(${$i18n.t('Local')})` : ''}
+										</option>
+									{/each}
+								</SettingsSelect>
+							</AdminSettingField>
+
+							<AdminSettingField
+								label={$i18n.t('settings.admin.interface.retrievalQueryTaskModel.label')}
+								forId="retrieval-query-task-model"
+							>
+								<SettingsSelect
+									id="retrieval-query-task-model"
+									bind:value={taskConfig.RETRIEVAL_QUERY_TASK_MODEL}
+									className="w-full"
+									placeholder={$i18n.t('Select a model')}
+									on:change={() => {
+										taskConfig.RETRIEVAL_QUERY_TASK_MODEL = normalizeModelSelection(
+											taskConfig.RETRIEVAL_QUERY_TASK_MODEL
+										);
+									}}
+								>
+									<option value="" selected
+										>{$i18n.t('settings.admin.interface.inheritTaskModel.label')}</option
+									>
+									{#each modelOptions as model}
+										<option value={model.id} class="bg-base-100 dark:bg-base-700">
+											{model.name}
+											{model?.connection_type === 'local' ? `(${$i18n.t('Local')})` : ''}
+										</option>
+									{/each}
+								</SettingsSelect>
+							</AdminSettingField>
+
+							<AdminSettingField
+								label={$i18n.t('settings.admin.interface.searchQueryTaskModel.label')}
+								forId="search-query-task-model"
+							>
+								<SettingsSelect
+									id="search-query-task-model"
+									bind:value={taskConfig.SEARCH_QUERY_TASK_MODEL}
+									className="w-full"
+									placeholder={$i18n.t('Select a model')}
+									on:change={() => {
+										taskConfig.SEARCH_QUERY_TASK_MODEL = normalizeModelSelection(
+											taskConfig.SEARCH_QUERY_TASK_MODEL
+										);
+									}}
+								>
+									<option value="" selected
+										>{$i18n.t('settings.admin.interface.inheritTaskModel.label')}</option
+									>
+									{#each modelOptions as model}
+										<option value={model.id} class="bg-base-100 dark:bg-base-700">
+											{model.name}
+											{model?.connection_type === 'local' ? `(${$i18n.t('Local')})` : ''}
+										</option>
+									{/each}
+								</SettingsSelect>
+							</AdminSettingField>
+						</div>
 					</div>
 
 					<div class="mt-2.5">
