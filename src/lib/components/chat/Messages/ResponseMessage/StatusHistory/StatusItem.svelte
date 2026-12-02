@@ -3,6 +3,7 @@
 	const i18n = getContext('i18n');
 	import WebSearchResults from '../WebSearchResults.svelte';
 	import Search from '$lib/components/icons/Search.svelte';
+	import ExclamationTriangle from '$lib/components/icons/ExclamationTriangle.svelte';
 	import { t } from 'i18next';
 
 	export let status = null;
@@ -99,6 +100,22 @@
 							</span>
 						</div>
 					{/each}
+				</div>
+			</div>
+		{:else if status?.action === 'url_citation_failed'}
+			<div class="flex items-center gap-2 w-full">
+				<ExclamationTriangle className="size-4 shrink-0 text-red-500" />
+				<div class="flex flex-col justify-center -space-y-0.5 min-w-0">
+					<div
+						class="text-red-600 dark:text-red-400 text-[0.90625rem] line-clamp-2 text-wrap font-medium"
+					>
+						{$i18n.t('Some linked pages could not be loaded and were not used as sources.')}
+					</div>
+					{#if status?.url}
+						<div class="text-red-500/80 dark:text-red-400/80 text-xs line-clamp-1 text-wrap" title={status.url}>
+							{status.url}
+						</div>
+					{/if}
 				</div>
 			</div>
 		{:else if status?.action === 'sources_retrieved' && status?.count !== undefined}

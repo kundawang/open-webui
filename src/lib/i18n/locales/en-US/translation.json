@@ -4521,6 +4521,7 @@
 	"Slim requires external services for embeddings, vector storage, and document extraction. Basic text files can be read locally.": "",
 	"Slim requires external speech providers. Local speech models and audio conversion are unavailable.": "",
 	"Soft": "Soft",
+	"Some linked pages could not be loaded and were not used as sources.": "",
 	"Something went wrong :/": "",
 	"Sonar": "",
 	"Sonar Deep Research": "",

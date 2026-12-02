@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import time
-from typing import Awaitable, Optional, Union
+from typing import Awaitable, Callable, Optional, Union
 from urllib.parse import quote
 
 import aiohttp
@@ -270,9 +270,18 @@ def _get_content_from_url_sync(request, url: str, config: dict):
         session.headers = WEB_LOADER_HEADERS
         session.verify = config['web.loader.ssl_verification']
         response = session.get(url, stream=True, timeout=30, allow_redirects=AIOHTTP_CLIENT_ALLOW_REDIRECTS)
-        response.raise_for_status()
         content_type = response.headers.get('Content-Type', '')
+        if response.status_code >= 400:
+            # An error response body must never be ingested as page evidence.
+            response.close()
+            raise ValueError(f'Fetching {url} failed with HTTP {response.status_code}')
+        response.raise_for_status()
+    except ValueError:
+        # HTTP error status (or validation-style value error) is a definitive fetch failure.
+        raise
     except Exception:
+        # Transport/probe failure: fall through to the configured loader, whose
+        # own error handling returns no documents for an unreachable page.
         content_type = ''
         response = None
 
@@ -1405,6 +1414,7 @@ async def get_sources_from_items(
     hybrid_search,
     full_context=False,
     user: UserModel | None = None,
+    on_error: Callable[[str | None, str], Awaitable[None]] | None = None,
 ):
     log.debug('items: %s %s %s %s %s', items, queries, embedding_function, reranking_function, full_context)
 
@@ -1533,12 +1543,36 @@ async def get_sources_from_items(
                     }
 
         elif item.get('type') == 'url':
-            content, docs = await get_content_from_url(request, item.get('url'))
-            if docs:
-                query_result = {
-                    'documents': [[content]],
-                    'metadatas': [[{'url': item.get('url'), 'name': item.get('url')}]],
-                }
+            # Auto web-citation / explicit URL attachments. Each URL is isolated:
+            # one failing page must not abort the other sources, and the failure
+            # is reported via on_error so the chat layer can tell the user. A
+            # failed or empty fetch never produces a query_result, so it can
+            # never reach the model as evidence.
+            url = item.get('url')
+            try:
+                content, docs = await get_content_from_url(request, url)
+            except Exception as e:
+                log.warning('Failed to fetch URL item %s: %s', url, e)
+                if on_error is not None:
+                    await on_error(url, f'{type(e).__name__}: {e}')
+            else:
+                if not docs:
+                    log.warning('URL item %s returned no readable documents', url)
+                    if on_error is not None:
+                        await on_error(url, 'no readable content')
+                else:
+                    query_result = {
+                        'documents': [[content]],
+                        'metadatas': [
+                            [
+                                {
+                                    'url': url,
+                                    'name': item.get('name') or url,
+                                    'source': url,
+                                }
+                            ]
+                        ],
+                    }
         elif item.get('type') == 'file':
             if item.get('context') == 'full' or bypass_embedding_and_retrieval:
                 if item.get('file', {}).get('data', {}).get('content', ''):

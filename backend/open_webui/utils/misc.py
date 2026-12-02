@@ -1359,9 +1359,14 @@ def is_raster_image_content_type(content_type: str | None) -> bool:
 
 
 def extract_urls(text: str) -> list[str]:
-    # Regex pattern to match URLs
-    url_pattern = re.compile(r'(https?://[^\s]+)', re.IGNORECASE)  # Matches http and https URLs
-    return url_pattern.findall(text)
+    # Hardened URL extraction for the auto web-citation chain: code blocks and
+    # inline code are ignored, trailing sentence punctuation is stripped, and
+    # URLs are normalized and de-duplicated. The fixed fetch cap is applied by
+    # open_webui.utils.web_citations.plan_citation_urls; this returns every
+    # distinct cleaned URL in first-seen order.
+    from open_webui.utils.web_citations import extract_all_urls
+
+    return extract_all_urls(text or '')
 
 
 # Let what falters have another chance,

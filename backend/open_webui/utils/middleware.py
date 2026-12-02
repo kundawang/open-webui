@@ -116,7 +116,6 @@ from open_webui.utils.misc import (
     add_or_update_system_message,
     add_or_update_user_message,
     convert_output_to_messages,
-    extract_urls,
     get_content_from_message,
     get_last_assistant_message,
     get_last_tool_result,
@@ -135,6 +134,11 @@ from open_webui.utils.misc import (
     prepend_to_first_user_message_content,
     set_last_user_message_content,
     strip_empty_content_blocks,
+)
+from open_webui.utils.web_citations import (
+    ACTION_URL_CITATION_FAILED,
+    format_citation_failure_message,
+    prepare_auto_citation_items,
 )
 from open_webui.utils.models import check_model_access
 from open_webui.utils.oauth import get_system_oauth_token
@@ -1752,6 +1756,30 @@ async def chat_completion_files_handler(
 ) -> tuple[dict, dict[str, list]]:
     __event_emitter__ = extra_params['__event_emitter__']
     sources = []
+    # Per-URL fetch failures from auto web-citation / URL attachments. The
+    # callback turns each failure into a user-visible status event; the failed
+    # URL contributes no source and therefore no evidence to the model.
+    url_citation_failures: list[dict] = []
+
+    async def _report_url_citation_error(url: str | None, reason: str) -> None:
+        url_value = url or ''
+        url_citation_failures.append({'url': url_value, 'reason': reason})
+        log.warning('URL citation fetch failed for %s: %s', url_value, reason)
+        try:
+            await __event_emitter__(
+                {
+                    'type': 'status',
+                    'data': {
+                        'action': ACTION_URL_CITATION_FAILED,
+                        'url': url_value,
+                        'description': format_citation_failure_message(url_value),
+                        'done': True,
+                        'error': True,
+                    },
+                }
+            )
+        except Exception:
+            log.debug('Failed to emit url citation failure event', exc_info=True)
 
     files = [item for item in (body.get('metadata', {}).get('files', None) or []) if item.get('type') != 'filesystem']
     if files:
@@ -1833,6 +1861,7 @@ async def chat_completion_files_handler(
                 hybrid_search=rag_config.get('rag.enable_hybrid_search'),
                 full_context=all_full_context or rag_config.get('rag.full_context'),
                 user=user,
+                on_error=_report_url_citation_error,
             )
         except Exception as e:
             log.exception(e)
@@ -1865,7 +1894,7 @@ async def chat_completion_files_handler(
             }
         )
 
-    return body, {'sources': sources}
+    return body, {'sources': sources, 'url_citation_failures': url_citation_failures}
 
 
 async def convert_url_images_to_base64(form_data, user=None):
@@ -2702,13 +2731,26 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if fallback and not (metadata.get('user_message') or {}).get('files'):
             set_last_user_message_content(fallback, form_data['messages'])
             prompt = fallback
-    # TODO: re-enable URL extraction from prompt
-    # urls = []
-    # if prompt and len(prompt or "") < 500 and (not files or len(files) == 0):
-    #     urls = extract_urls(prompt)
+    # Auto web citation: when the user's auto web-citation mode is enabled,
+    # recover the real http(s) URLs pasted in the last user message and add
+    # them as RAG URL items. The parser strips sentence-end punctuation,
+    # normalizes/de-duplicates and caps the count; URLs already carried by
+    # attached files or explicit URL items are skipped. The files pipeline below
+    # enforces the current URL safety validation and permission boundaries, and
+    # per-URL fetch failures are reported to the user without becoming evidence.
+    citation_prep = await prepare_auto_citation_items(
+        prompt=prompt,
+        files=[*(files or []), *((metadata.get('user_message') or {}).get('files') or [])],
+        features=features,
+        user=user,
+        request=request,
+        event_emitter=event_emitter,
+    )
+    if citation_prep.items:
+        files = [*(files or []), *citation_prep.items]
+        metadata['auto_web_citation'] = {'enabled': True, 'urls': citation_prep.urls}
 
     if files:
-        # files = [*files, *[{"type": "url", "url": url, "name": url} for url in urls]]
         # Remove duplicate files based on their content
         files = list({json.dumps(f, sort_keys=True): f for f in files}.values())
 
@@ -2966,6 +3008,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         try:
             form_data, flags = await chat_completion_files_handler(request, form_data, extra_params, user)
             sources.extend(flags.get('sources', []))
+            if flags.get('url_citation_failures'):
+                metadata['url_citation_failures'] = flags['url_citation_failures']
         except Exception as e:
             log.exception(e)
 
