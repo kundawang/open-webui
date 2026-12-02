@@ -10,6 +10,17 @@ from open_webui.models.config import Config
 from open_webui.models.memories import Memories
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.memory_selection import (
+    DEFAULT_CONTEXT_TOKEN_BUDGET,
+    DEFAULT_TOTAL_TOKEN_BUDGET,
+    DEFAULT_USER_TOKEN_BUDGET,
+    SECTION_NEIGHBORHOOD,
+    MemoryBudget,
+    MemoryCandidate,
+    candidates_from_search_result,
+    lexical_relevance,
+    select_memory_entries,
+)
 from open_webui.utils.misc import get_content_from_message, get_last_user_message_item
 
 log = logging.getLogger(__name__)
@@ -232,20 +243,29 @@ def memory_path_hints(query: str, memories: list, limit: int = 6) -> list[str]:
     if not lowered:
         return []
 
-    hints: list[str] = []
-    for memory in sorted(memories or [], key=lambda item: (item.path or '', item.content or '', item.id or '')):
+    # Rank each distinct path by how specifically it matches the query so the
+    # hint-expansion cap is spent on relevant paths instead of the
+    # lexicographically first ones. Lower rank is better; path is the stable
+    # tie-breaker.
+    ranked_hints: dict[str, int] = {}
+    for memory in memories or []:
         path = memory.path
-        if not path or path in hints:
+        if not path or path in ranked_hints:
             continue
         parts = _path_parts(path)
         last = parts[-1] if parts else path
-        if path.lower() in lowered or last.lower() in lowered:
-            hints.append(path)
+        if path.lower() in lowered:
+            rank = 0
+        elif last.lower() in lowered:
+            rank = 1
         elif any(len(part) >= 3 and part.lower() in lowered for part in parts):
-            hints.append(path)
-        if len(hints) >= limit:
-            break
-    return hints
+            rank = 2
+        else:
+            continue
+        ranked_hints[path] = min(ranked_hints.get(path, rank), rank)
+
+    ordered = sorted(ranked_hints, key=lambda path: (ranked_hints[path], path))
+    return ordered[: max(1, min(limit or 6, 20))]
 
 
 def validate_memory_operations(form_data) -> list[dict]:
@@ -303,8 +323,48 @@ async def memory_context_enabled(user, features: dict) -> bool:
     )
 
 
+def _parse_token_limit(raw: Any, default: int) -> int:
+    """Parse a configured token budget, tolerating bad/absent config values."""
+    if raw is None:
+        return default
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _path_relevance_score(rank: tuple | None) -> float:
+    """Map the structural ``_path_rank`` tuple to a deterministic [0, 1] score."""
+    if rank is None:
+        return 0.0
+    kind = rank[0]
+    if kind == 0:  # memory path equals the lookup path
+        return 1.0
+    if kind == 1:  # memory path is below the lookup path
+        return max(0.55, 0.95 - 0.08 * max(0, rank[1]))
+    if kind == 2:  # lookup path is below the memory path
+        return max(0.45, 0.85 - 0.08 * max(0, rank[1]))
+    if kind == 3:  # sibling paths sharing a parent
+        return 0.7
+    if kind == 4:  # shared path parts
+        return min(0.65, 0.35 + 0.05 * max(0, -rank[1]))
+    if kind == 5:  # same basename
+        return 0.4
+    return 0.0
+
+
 async def recall_memories(request, messages: list[dict], user, model: dict | None = None, sent: str = '') -> str:
-    """Recall memories for the latest turn, leaving out any whose line is already in the earlier recall text `sent`."""
+    """Recall memories for the latest turn and select whole entries within budget.
+
+    Candidates are gathered from the user's explicit ``user`` memories,
+    path-neighborhood ``context`` rows and vector retrieval hits. They are
+    deduplicated by memory id, ranked by fixed type priority (explicit user
+    memories first) then retrieval relevance, and admitted as complete entries
+    under controllable user/context token quotas plus a total budget. Entries
+    that do not fit are discarded whole and recorded in the selection report and
+    logs with a reason; truncated facts are never rendered. Lines already present
+    in an earlier recall replay (``sent``) are excluded.
+    """
     if not model_allows_memory(model):
         return ''
 
@@ -329,23 +389,40 @@ async def recall_memories(request, messages: list[dict], user, model: dict | Non
         return ''
 
     all_memories = await Memories.get_memories_by_user_id(user.id)
+    all_memories = all_memories or []
+
     results = None
     try:
         from open_webui.routers.memories import QueryMemoryForm, query_memory
 
         results = await query_memory(request, QueryMemoryForm(content=query, k=8), user)
     except Exception as e:
-        log.debug(e)
+        log.debug('Memory vector recall failed: %s', e)
 
-    sections = {'user': [], 'neighborhood': [], 'context': []}
-    seen_ids = set()
-    for memory in sorted(
-        [memory for memory in (all_memories or []) if memory.type == 'user'],
-        key=lambda item: (item.path or '', item.updated_at or 0, item.id or ''),
-    ):
-        seen_ids.add(memory.id)
-        sections['user'].append(memory_label(memory))
+    candidates: list[MemoryCandidate] = []
+    candidates_by_id: dict[str, MemoryCandidate] = {}
 
+    # Backbone source 1: every explicit user memory. These are the highest
+    # priority class; lexical relevance against the query orders them inside the
+    # user quota when the budget cannot hold all of them.
+    for memory in all_memories:
+        if Memories.normalize_memory_type(getattr(memory, 'type', None)) != 'user':
+            continue
+        candidate = MemoryCandidate(
+            id=memory.id,
+            content=memory.content or '',
+            type='user',
+            path=memory.path,
+            source='user_list',
+            updated_at=memory.updated_at or 0,
+            score=lexical_relevance(memory_label(memory), query),
+        )
+        candidates.append(candidate)
+        if memory.id:
+            candidates_by_id[memory.id] = candidate
+
+    # Backbone source 2: context rows under path hints. Structural path
+    # relevance gives these a retrieval signal independent of embeddings.
     for hint in memory_path_hints(query, all_memories):
         for memory in search_memory_rows(
             all_memories,
@@ -353,73 +430,93 @@ async def recall_memories(request, messages: list[dict], user, model: dict | Non
             memory_type='context',
             limit=4,
         ):
-            if memory.id in seen_ids:
+            path_score = _path_relevance_score(_path_rank(memory.path, hint))
+            existing = candidates_by_id.get(memory.id) if memory.id else None
+            if existing is not None:
+                existing.score = max(existing.score or 0.0, path_score)
                 continue
-            seen_ids.add(memory.id)
-            sections['neighborhood'].append(memory_label(memory))
-
-    if results and hasattr(results, 'documents') and results.documents:
-        for doc_idx, doc in enumerate(results.documents[0]):
-            if not doc:
-                continue
-
-            metadata = {}
-            if results.metadatas and results.metadatas[0] and len(results.metadatas[0]) > doc_idx:
-                metadata = results.metadatas[0][doc_idx] or {}
-
-            memory_id = None
-            if results.ids and results.ids[0] and len(results.ids[0]) > doc_idx:
-                memory_id = results.ids[0][doc_idx]
-            if memory_id and memory_id in seen_ids:
-                continue
-            if memory_id:
-                seen_ids.add(memory_id)
-
-            content = str(doc)
-            if metadata.get('path') and content.startswith(f'{metadata.get("path")}\n'):
-                content = content[len(metadata.get('path')) + 1 :]
-            label = f'{metadata.get("path")}: {content}' if metadata.get('path') else content
-            sections[Memories.normalize_memory_type(metadata.get('type'))].append(label)
-
-    parts = []
-    for title, key in (
-        ('User Memory', 'user'),
-        ('Memory Neighborhood', 'neighborhood'),
-        ('Relevant Context', 'context'),
-    ):
-        if sections[key]:
-            ordered = sorted(
-                (memory for memory in sections[key] if f'- {memory}\n' not in sent),
-                key=lambda memory: (memory.casefold(), memory),
+            candidate = MemoryCandidate(
+                id=memory.id,
+                content=memory.content or '',
+                type='context',
+                path=memory.path,
+                source='path_neighborhood',
+                section=SECTION_NEIGHBORHOOD,
+                updated_at=memory.updated_at or 0,
+                score=path_score,
             )
-            if not ordered:
+            candidates.append(candidate)
+            if memory.id:
+                candidates_by_id[memory.id] = candidate
+
+    # Backbone source 3: vector retrieval. Retrieval relevance is attached to
+    # the row already gathered (dedup by id); orphan hits become candidates.
+    if results and getattr(results, 'documents', None) and results.documents:
+        for vector_candidate in candidates_from_search_result(results, source='vector'):
+            existing = candidates_by_id.get(vector_candidate.id) if vector_candidate.id else None
+            if existing is not None:
+                existing.score = max(existing.score or 0.0, vector_candidate.score or 0.0)
                 continue
-            parts.append(f'[{title}]\n' + '\n'.join(f'- {memory}' for memory in ordered))
-    if not parts:
+            candidates.append(vector_candidate)
+            if vector_candidate.id:
+                candidates_by_id[vector_candidate.id] = vector_candidate
+
+    # Do not re-send entries whose complete line is already in earlier recall output.
+    if sent:
+        candidates = [candidate for candidate in candidates if f'{candidate.rendered_line()}\n' not in sent]
+
+    if not candidates:
         return ''
 
-    config = await Config.get_many('memories.user_char_limit', 'memories.context_char_limit')
-    try:
-        user_limit = max(250, int(config.get('memories.user_char_limit') or 2000))
-    except Exception:
-        user_limit = 2000
-    try:
-        context_limit = max(250, int(config.get('memories.context_char_limit') or 2000))
-    except Exception:
-        context_limit = 2000
+    config = await Config.get_many(
+        'memories.user_token_limit',
+        'memories.context_token_limit',
+        'memories.total_token_limit',
+    )
+    budget = MemoryBudget(
+        total_tokens=_parse_token_limit(config.get('memories.total_token_limit'), DEFAULT_TOTAL_TOKEN_BUDGET),
+        user_tokens=_parse_token_limit(config.get('memories.user_token_limit'), DEFAULT_USER_TOKEN_BUDGET),
+        context_tokens=_parse_token_limit(config.get('memories.context_token_limit'), DEFAULT_CONTEXT_TOKEN_BUDGET),
+    )
 
-    user_parts = [part for part in parts if part.startswith('[User Memory]')]
-    context_parts = [part for part in parts if not part.startswith('[User Memory]')]
-    rendered = '\n\n'.join(
-        [
-            '\n\n'.join(user_parts)[:user_limit],
-            '\n\n'.join(context_parts)[:context_limit],
-        ]
-    ).strip()
-    if not rendered:
+    selection = select_memory_entries(candidates, budget=budget, query=query)
+    report = selection.report
+
+    if report.dropped:
+        log.info(
+            'Memory context selection for user %s: selected %d/%d entries, used %d/%d tokens '
+            '(user quota=%s, context quota=%s); dropped %d with reasons [%s]',
+            getattr(user, 'id', '?'),
+            len(report.selected),
+            report.candidates_in,
+            report.used_tokens,
+            budget.total_tokens,
+            budget.user_tokens,
+            budget.context_tokens,
+            len(report.dropped),
+            report.drop_summary(),
+        )
+        for drop in report.dropped:
+            log.info(
+                'Memory entry omitted from model context: id=%s reason=%s tokens=%s source=%s detail=%s',
+                drop.id,
+                drop.reason,
+                drop.tokens,
+                drop.source,
+                drop.detail,
+            )
+    else:
+        log.debug(
+            'Memory context selection: selected %d entries using %d/%d tokens',
+            len(report.selected),
+            report.used_tokens,
+            budget.total_tokens,
+        )
+
+    if not selection.text:
         return ''
 
-    return f'{MEMORY_CONTEXT_OPEN}\n{rendered}\n{MEMORY_CONTEXT_CLOSE}'
+    return f'{MEMORY_CONTEXT_OPEN}\n{selection.text}\n{MEMORY_CONTEXT_CLOSE}'
 
 
 async def add_memory_context(request, form_data: dict, user, model: dict | None = None):

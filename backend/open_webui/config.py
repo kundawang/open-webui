@@ -409,6 +409,10 @@ ENABLE_MEMORY_BACKGROUND_REVIEW = os.getenv('ENABLE_MEMORY_BACKGROUND_REVIEW', '
 MEMORIES_REVIEW_INTERVAL_TURNS = int(os.getenv('MEMORIES_REVIEW_INTERVAL_TURNS', '10'))
 MEMORIES_USER_CHAR_LIMIT = int(os.getenv('MEMORIES_USER_CHAR_LIMIT', '2000'))
 MEMORIES_CONTEXT_CHAR_LIMIT = int(os.getenv('MEMORIES_CONTEXT_CHAR_LIMIT', '2000'))
+# Token budgets for whole-entry memory selection before the context enters the model.
+MEMORIES_USER_TOKEN_LIMIT = int(os.getenv('MEMORIES_USER_TOKEN_LIMIT', '1000'))
+MEMORIES_CONTEXT_TOKEN_LIMIT = int(os.getenv('MEMORIES_CONTEXT_TOKEN_LIMIT', '1600'))
+MEMORIES_TOTAL_TOKEN_LIMIT = int(os.getenv('MEMORIES_TOTAL_TOKEN_LIMIT', '2400'))
 
 CODE_INTERPRETER_ENGINE = os.getenv('CODE_INTERPRETER_ENGINE', 'pyodide')
 
@@ -2990,6 +2994,9 @@ DEFAULT_CONFIG = {
     'memories.review_interval_turns': MEMORIES_REVIEW_INTERVAL_TURNS,
     'memories.user_char_limit': MEMORIES_USER_CHAR_LIMIT,
     'memories.context_char_limit': MEMORIES_CONTEXT_CHAR_LIMIT,
+    'memories.user_token_limit': MEMORIES_USER_TOKEN_LIMIT,
+    'memories.context_token_limit': MEMORIES_CONTEXT_TOKEN_LIMIT,
+    'memories.total_token_limit': MEMORIES_TOTAL_TOKEN_LIMIT,
     'code_interpreter.engine': CODE_INTERPRETER_ENGINE,
     'code_interpreter.prompt_template': CODE_INTERPRETER_PROMPT_TEMPLATE,
     'code_interpreter.jupyter.url': CODE_INTERPRETER_JUPYTER_URL,
