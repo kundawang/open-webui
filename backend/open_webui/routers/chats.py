@@ -94,6 +94,7 @@ CHAT_CONFIG_KEYS = {
     'TOOL_SEARCH_DECISIONS_MODEL': 'chat.tool_search.decisions.model',
     'TOOL_SEARCH_DECISIONS_THRESHOLD': 'chat.tool_search.decisions.threshold',
     'TOOL_SEARCH_DECISIONS_PROMPT': 'chat.tool_search.decisions.prompt',
+    'TOOL_SEARCH_EMBEDDINGS_THRESHOLD': 'chat.tool_search.embeddings.threshold',
     'TOOL_SEARCH_DEFER_THRESHOLD': 'chat.tool_search.defer_threshold',
     'TOOL_SEARCH_ALWAYS_LOADED': 'chat.tool_search.always_loaded',
     'TOOL_SEARCH_DEFER_BUILTIN_TOOLS': 'chat.tool_search.defer_builtin_tools',
@@ -284,6 +285,7 @@ class ChatConfigForm(BaseModel):
     TOOL_SEARCH_DECISIONS_MODEL: str = 'gpt-6-luna'
     TOOL_SEARCH_DECISIONS_THRESHOLD: float = Field(default=0.5, ge=0, le=1, allow_inf_nan=False)
     TOOL_SEARCH_DECISIONS_PROMPT: str = ''
+    TOOL_SEARCH_EMBEDDINGS_THRESHOLD: float = Field(default=0.3, ge=0, le=1, allow_inf_nan=False)
     TOOL_SEARCH_DEFER_THRESHOLD: int = 400
     TOOL_SEARCH_ALWAYS_LOADED: list[str] = []
     TOOL_SEARCH_DEFER_BUILTIN_TOOLS: bool = True
@@ -982,6 +984,7 @@ async def set_chat_config(form_data: ChatConfigForm, user=Depends(get_admin_user
             in {
                 'TOOL_SEARCH_ENGINE',
                 'TOOL_SEARCH_LIST_TOOLS',
+                'TOOL_SEARCH_EMBEDDINGS_THRESHOLD',
                 'ENABLE_TOOL_PERMISSIONS_AUTO',
                 'ENABLE_TOOL_CALL_LABELS',
                 'VISUALIZATION_PROMPT_TEMPLATE',

@@ -74,6 +74,7 @@
 		TOOL_SEARCH_DECISIONS_MODEL: 'gpt-6-luna',
 		TOOL_SEARCH_DECISIONS_THRESHOLD: 0.5,
 		TOOL_SEARCH_DECISIONS_PROMPT: '',
+		TOOL_SEARCH_EMBEDDINGS_THRESHOLD: 0.3,
 		TOOL_SEARCH_DEFER_THRESHOLD: 400,
 		TOOL_SEARCH_ALWAYS_LOADED: [] as string[],
 		TOOL_SEARCH_DEFER_BUILTIN_TOOLS: true,
@@ -162,6 +163,9 @@
 		),
 		TOOL_SEARCH_DECISIONS_PROMPT: $i18n.t(
 			'settings.admin.interface.toolSearchDecisionsPrompt.label'
+		),
+		TOOL_SEARCH_EMBEDDINGS_THRESHOLD: $i18n.t(
+			'settings.admin.interface.toolSearchEmbeddingsThreshold.label'
 		),
 		TOOL_SEARCH_DEFER_BUILTIN_TOOLS: $i18n.t(
 			'settings.admin.interface.toolSearchDeferBuiltinTools.label'
@@ -720,6 +724,24 @@
 								{$i18n.t('settings.admin.interface.toolSearchEmbeddings.settings')}
 							</a>
 						</p>
+						<AdminSettingField
+							label={$i18n.t('settings.admin.interface.toolSearchEmbeddingsThreshold.label')}
+							description={$i18n.t(
+								'settings.admin.interface.toolSearchEmbeddingsThreshold.description'
+							)}
+							forId="tool-search-embeddings-threshold"
+						>
+							<input
+								id="tool-search-embeddings-threshold"
+								type="number"
+								min="0"
+								max="1"
+								step="0.01"
+								class={inputClass}
+								bind:value={chatConfig.TOOL_SEARCH_EMBEDDINGS_THRESHOLD}
+								required
+							/>
+						</AdminSettingField>
 					{:else if chatConfig.TOOL_SEARCH_ENGINE === 'decisions'}
 						<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
 							<AdminSettingField

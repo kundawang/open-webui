@@ -7,6 +7,7 @@ Discovery does not change the provider `tools` array.
 import asyncio
 import fnmatch
 import hashlib
+import logging
 import math
 import re
 import unicodedata
@@ -22,6 +23,8 @@ from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import add_or_update_system_message
 from open_webui.utils.tool_calling import parse_arguments
 
+log = logging.getLogger(__name__)
+
 SEARCH_TOOL_NAME = 'search_tools'
 CALL_TOOL_NAME = 'call_tool'
 MAX_SEARCH_COUNT = 20
@@ -29,6 +32,10 @@ DEFAULT_SEARCH_COUNT = 5
 EMBEDDING_CACHE_SIZE = 2048
 DECISIONS_BATCH_SIZE = 400
 LISTING_DESCRIPTION_MAX_CHARS = 100
+# Cosine-similarity floor for embedding matches. Cosine lives in [-1, 1]; the
+# configured threshold is restricted to [0, 1] so unrelated tools (scores near
+# or below zero) are never handed to the model just because a count was requested.
+DEFAULT_TOOL_SEARCH_EMBEDDINGS_THRESHOLD = 0.3
 DEFAULT_TOOL_SEARCH_DECISIONS_PROMPT = (
     'Estimate the probability that this tool is relevant to satisfying '
     'the request, directly or as a necessary step. Consider meaning '
@@ -419,17 +426,101 @@ def validate_embedding_vectors(vectors, count: int, dimensions: int | None = Non
 
     try:
         result = np.asarray(vectors, dtype=float)
-        if (
-            result.ndim != 2
-            or result.shape[0] != count
-            or result.shape[1] == 0
-            or (dimensions is not None and result.shape[1] != dimensions)
-            or not np.isfinite(result).all()
-        ):
-            raise ValueError
-        return result
     except (TypeError, ValueError):
-        raise ToolSearchError('Embedding search received invalid vectors.') from None
+        raise ToolSearchError(
+            'Embedding search received invalid vectors: the embedding service returned data that '
+            'could not be converted to numeric vectors. Check the configured embedding model and service.'
+        ) from None
+    expected_dimensions = dimensions if dimensions is not None else None
+    if (
+        result.ndim != 2
+        or result.shape[0] != count
+        or result.shape[1] == 0
+        or (dimensions is not None and result.shape[1] != dimensions)
+        or not np.isfinite(result).all()
+    ):
+        dimension_text = (
+            f'{expected_dimensions} dimension(s)'
+            if expected_dimensions is not None
+            else 'any positive number of dimensions'
+        )
+        raise ToolSearchError(
+            f'Embedding search received invalid vectors: expected {count} vector(s) with '
+            f'{dimension_text}, got shape {result.shape}. Verify the embedding model is loaded and '
+            'returns one vector per input with consistent dimensions and no NaN or infinite values.'
+        )
+    return result
+
+
+def validate_embedding_threshold(threshold) -> float:
+    """Validate the configured cosine-similarity cutoff; never fall back to a loose default."""
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ToolSearchError(
+            'Embedding relevance threshold must be a finite number between 0 and 1; '
+            f'got {threshold!r}. Update Tool Search settings instead of disabling the threshold.'
+        )
+    value = float(threshold)
+    if not math.isfinite(value) or not 0 <= value <= 1:
+        raise ToolSearchError(
+            'Embedding relevance threshold must be a finite number between 0 and 1; '
+            f'got {threshold!r}. Update Tool Search settings instead of disabling the threshold.'
+        )
+    return value
+
+
+async def _embed_tool_vectors(
+    *,
+    embedding_function,
+    query: str,
+    names: list[str],
+    candidates: dict[str, dict],
+    content_prefix: str,
+    query_prefix: str,
+    user,
+    cache: OrderedDict,
+) -> tuple[object, dict[str, object]]:
+    """Embed the query and every uncached tool document, updating the LRU cache.
+
+    Cache keys are user-scoped ``(user id, content prefix, text hash)``, so users
+    never share each other's entries even for identical tool definitions.
+    Embedding-service failures and invalid vectors become diagnosable
+    ``ToolSearchError`` instances; nothing is returned unthresholded on failure.
+    """
+    try:
+        query_vector = validate_embedding_vectors(await embedding_function([query], prefix=query_prefix, user=user), 1)
+        vectors = {}
+        missing = {}
+        for name in names:
+            text = semantic_tool_text(name, candidates[name])
+            key = (user.id, content_prefix, hashlib.sha256(text.encode()).hexdigest())
+            if key in cache:
+                vectors[name] = cache[key]
+                cache.move_to_end(key)
+            else:
+                missing[name] = (key, text)
+        if missing:
+            embedded = validate_embedding_vectors(
+                await embedding_function([text for _, text in missing.values()], prefix=content_prefix, user=user),
+                len(missing),
+                query_vector.shape[1],
+            )
+            for (name, (key, _)), vector in zip(missing.items(), embedded, strict=True):
+                vector = vector.copy()
+                vectors[name] = vector
+                cache[key] = vector
+                cache.move_to_end(key)
+                while len(cache) > EMBEDDING_CACHE_SIZE:
+                    cache.popitem(last=False)
+    except ToolSearchError:
+        raise
+    except Exception as error:
+        log.exception('Tool embedding service call failed')
+        detail = str(error).strip() or error.__class__.__name__
+        raise ToolSearchError(
+            f'Embedding search failed: embedding service error: {detail}. '
+            'Check the Documents embedding settings and the embedding service status.'
+        ) from error
+    return query_vector, vectors
 
 
 async def search_tools_with_embeddings(query: str, candidates: dict[str, dict], count: int, request, user) -> list[str]:
@@ -438,46 +529,60 @@ async def search_tools_with_embeddings(query: str, candidates: dict[str, dict], 
     embedding_function = getattr(request.app.state, 'EMBEDDING_FUNCTION', None) if request else None
     if embedding_function is None or user is None:
         raise ToolSearchError('Embedding search requires a configured embedding model and user context.')
-    config = await Config.get_many('rag.embedding_query_prefix', 'rag.embedding_content_prefix')
+    config = await Config.get_many(
+        'rag.embedding_query_prefix',
+        'rag.embedding_content_prefix',
+        'chat.tool_search.embeddings.threshold',
+    )
     content_prefix = config['rag.embedding_content_prefix']
+    # An invalid threshold is a configuration error: raise it instead of silently
+    # returning the top-count tools regardless of relevance.
+    threshold = validate_embedding_threshold(
+        config.get('chat.tool_search.embeddings.threshold', DEFAULT_TOOL_SEARCH_EMBEDDINGS_THRESHOLD)
+    )
     state = request.app.state
     cache_state = getattr(state, 'tool_search_embedding_cache', None)
+    # The cache is bound to the embedding function instance: a reconfigured model
+    # yields a new function and must not reuse vectors from a different model/dim.
     if cache_state is None or cache_state['function'] is not embedding_function:
         cache_state = {'function': embedding_function, 'vectors': OrderedDict()}
         state.tool_search_embedding_cache = cache_state
     cache = cache_state['vectors']
-    query_vector = validate_embedding_vectors(
-        await embedding_function([query], prefix=config['rag.embedding_query_prefix'], user=user), 1
-    )
     names = sorted(candidates)
-    vectors = {}
-    missing = {}
-    for name in names:
-        text = semantic_tool_text(name, candidates[name])
-        key = (user.id, content_prefix, hashlib.sha256(text.encode()).hexdigest())
-        if key in cache:
-            vectors[name] = cache[key]
-            cache.move_to_end(key)
-        else:
-            missing[name] = (key, text)
-    if missing:
-        embedded = validate_embedding_vectors(
-            await embedding_function([text for _, text in missing.values()], prefix=content_prefix, user=user),
-            len(missing),
-            query_vector.shape[1],
-        )
-        for (name, (key, _)), vector in zip(missing.items(), embedded, strict=True):
-            vector = vector.copy()
-            vectors[name] = vector
-            cache[key] = vector
-            cache.move_to_end(key)
-            while len(cache) > EMBEDDING_CACHE_SIZE:
-                cache.popitem(last=False)
+    query_vector, vectors = await _embed_tool_vectors(
+        embedding_function=embedding_function,
+        query=query,
+        names=names,
+        candidates=candidates,
+        content_prefix=content_prefix,
+        query_prefix=config['rag.embedding_query_prefix'],
+        user=user,
+        cache=cache,
+    )
     documents = validate_embedding_vectors([vectors[name] for name in names], len(names), query_vector.shape[1])
     scores = cosine_similarity(query_vector[0], documents)
-    return [name for name, _ in sorted(zip(names, scores, strict=True), key=lambda item: (-float(item[1]), item[0]))][
-        :count
-    ]
+    ranked = sorted(zip(names, scores, strict=True), key=lambda item: (-float(item[1]), item[0]))
+    log.debug(
+        'Tool embedding search query=%r threshold=%.4f scores=%s',
+        query,
+        threshold,
+        [(name, round(float(score), 4)) for name, score in ranked],
+    )
+    # Low-confidence tools are dropped before the count limit, so the result may
+    # be empty rather than padding the answer with the least-irrelevant tools.
+    matches = [name for name, score in ranked if float(score) >= threshold]
+    if not matches and ranked:
+        top_name, top_score = ranked[0]
+        log.info(
+            'Embedding tool search returned no matches above threshold %.3f '
+            '(query=%r, top=%s score=%.4f, candidates=%d).',
+            threshold,
+            query,
+            top_name,
+            float(top_score),
+            len(names),
+        )
+    return matches[:count]
 
 
 async def rank_deferred_tools(
@@ -499,6 +604,15 @@ async def rank_deferred_tools(
             return await search_tools_with_embeddings(query, candidates, count, request, user)
         except ToolSearchError:
             raise
-        except Exception:
-            raise ToolSearchError('Embedding search failed. Check the Documents embedding settings.') from None
+        except Exception as error:
+            # Keep the original cause so the model-facing error and server logs
+            # say whether the embedding service was unreachable, rejected the
+            # request, or returned something unusable. Never fall back to
+            # unthresholded results or another engine.
+            log.exception('Tool embedding search failed')
+            detail = str(error).strip() or error.__class__.__name__
+            raise ToolSearchError(
+                f'Embedding search failed: {detail}. Check the Documents embedding settings and '
+                'the embedding service status.'
+            ) from error
     raise ToolSearchError('Unknown tool search engine. Check the Tool Search settings.')

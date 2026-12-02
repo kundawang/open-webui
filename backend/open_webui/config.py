@@ -2288,6 +2288,10 @@ TOOL_SEARCH_DECISIONS_API_KEY = os.getenv('TOOL_SEARCH_DECISIONS_API_KEY', '')
 TOOL_SEARCH_DECISIONS_MODEL = os.getenv('TOOL_SEARCH_DECISIONS_MODEL', 'gpt-6-luna')
 TOOL_SEARCH_DECISIONS_THRESHOLD = float(os.getenv('TOOL_SEARCH_DECISIONS_THRESHOLD', '0.5'))
 TOOL_SEARCH_DECISIONS_PROMPT = os.getenv('TOOL_SEARCH_DECISIONS_PROMPT', '')
+# Minimum cosine similarity for an embedding tool match. Results below the cutoff
+# are dropped, so search_tools can return an empty list instead of forcing the
+# top-count tools (which may be unrelated or unsafe) on the model.
+TOOL_SEARCH_EMBEDDINGS_THRESHOLD = float(os.getenv('TOOL_SEARCH_EMBEDDINGS_THRESHOLD', '0.3'))
 
 TOOL_SEARCH_DEFER_THRESHOLD = int(os.getenv('TOOL_SEARCH_DEFER_THRESHOLD', '400'))
 
@@ -3325,6 +3329,7 @@ DEFAULT_CONFIG = {
     'chat.tool_search.decisions.model': TOOL_SEARCH_DECISIONS_MODEL,
     'chat.tool_search.decisions.threshold': TOOL_SEARCH_DECISIONS_THRESHOLD,
     'chat.tool_search.decisions.prompt': TOOL_SEARCH_DECISIONS_PROMPT,
+    'chat.tool_search.embeddings.threshold': TOOL_SEARCH_EMBEDDINGS_THRESHOLD,
     'chat.tool_search.defer_threshold': TOOL_SEARCH_DEFER_THRESHOLD,
     'chat.tool_search.always_loaded': TOOL_SEARCH_ALWAYS_LOADED,
     'chat.tool_search.defer_builtin_tools': TOOL_SEARCH_DEFER_BUILTIN_TOOLS,
