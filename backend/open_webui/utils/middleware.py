@@ -186,6 +186,7 @@ from open_webui.utils.tool_calling import (
     split_tool_calls,
     tool_repetition_error,
 )
+from open_webui.utils.tool_parameters import ToolParameterValidationError
 from open_webui.utils.tool_search import apply_tool_search, resolve_tool_call, split_tool_call_batches
 from open_webui.utils.tools import (
     connect_mcp_server,
@@ -3215,6 +3216,28 @@ async def build_chat_response_context(request, form_data, user, model, metadata,
     }
 
 
+async def _invoke_prepared_tool(tool, form_data, metadata, params):
+    """Resolve the up-to-date callable and run it, mapping tool errors.
+
+    Argument-validation failures are turned into a diagnosable error payload
+    (with field-level details) rather than propagating; the underlying
+    function never executes in that case.
+    """
+    function = await get_updated_tool_function(
+        function=tool['callable'],
+        extra_params={
+            '__messages__': form_data.get('messages', []),
+            '__files__': metadata.get('files') or [],
+        },
+    )
+    try:
+        return await function(**params)
+    except ToolParameterValidationError as e:
+        return e.to_tool_error()
+    except Exception as e:
+        return {'error': str(e)}
+
+
 async def execute_tool_call(form_data, metadata, event_caller, tool_call, history=None):
     """Execute a resolved call; resumed approvals use the same validation and loop policy."""
     name = tool_call.get('name', '')
@@ -3275,14 +3298,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, histor
         tool_call['started_at'] = time.time()
         started = time.perf_counter()
         try:
-            function = await get_updated_tool_function(
-                function=tool['callable'],
-                extra_params={
-                    '__messages__': form_data.get('messages', []),
-                    '__files__': metadata.get('files') or [],
-                },
-            )
-            result = await function(**params)
+            result = await _invoke_prepared_tool(tool, form_data, metadata, params)
         finally:
             tool_call['ended_at'] = time.time()
             tool_call['duration'] = time.perf_counter() - started

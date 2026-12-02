@@ -14,7 +14,6 @@ from typing import (
     Callable,
     Optional,
     Type,
-    get_args,
     get_type_hints,
 )
 from urllib.parse import quote, urlencode
@@ -132,6 +131,11 @@ from open_webui.utils.plugin import (
     set_tool_module_in_cache,
 )
 from open_webui.utils.tether import RelayInterrupted, get_tether_connections
+from open_webui.utils.tool_parameters import (
+    build_tool_parameters_model,
+    coerce_primitive_kwargs,
+    validate_tool_kwargs,
+)
 from open_webui.utils.machines import (
     get_machine_client,
     get_machine_url,
@@ -311,23 +315,6 @@ async def get_async_tool_function_and_apply_extra_params(
     else:
         sig, type_hints = function_introspection
 
-    def coerce_kwargs(kwargs):
-        for name, value in kwargs.items():
-            if name not in sig.parameters or value is None:
-                continue
-
-            annotation = type_hints.get(name, sig.parameters[name].annotation)
-            args = set(get_args(annotation))
-            if isinstance(value, str) and (annotation is int or args == {int, type(None)}):
-                kwargs[name] = int(value)
-            elif (
-                isinstance(value, (int, float))
-                and not isinstance(value, bool)
-                and (annotation is str or args == {str, type(None)})
-            ):
-                kwargs[name] = str(value)
-        return kwargs
-
     extra_params = {k: v for k, v in extra_params.items() if k in sig.parameters}
     partial_func = partial(function, **extra_params)
 
@@ -343,16 +330,33 @@ async def get_async_tool_function_and_apply_extra_params(
 
     new_sig = inspect.Signature(parameters=parameters, return_annotation=sig.return_annotation)
 
-    if inspect.iscoroutinefunction(function):
-        # wrap the functools.partial as python-genai has trouble with it
-        # https://github.com/googleapis/python-genai/issues/907
-        async def new_function(*args, **kwargs):
-            return await partial_func(*args, **coerce_kwargs(kwargs))
+    # Build the strict Pydantic model for the parameters the LLM is allowed
+    # to supply. Frozen internal parameters (__user__, ...) are excluded and
+    # extra fields are forbidden, so a model cannot smuggle forged internal
+    # parameters through. None means a **kwargs-only proxy: pass through.
+    try:
+        validation_model = build_tool_parameters_model(function, sig, type_hints, set(extra_params))
+    except Exception:
+        # An exotic signature that cannot be modeled must not take the whole
+        # tool down: fall back to the legacy lenient coercion path.
+        log.exception('Failed to build parameter validation model for %s', function.__name__)
+        validation_model = None
 
-    else:
-        # Make it a coroutine function when it is not already
-        async def new_function(*args, **kwargs):
-            return partial_func(*args, **coerce_kwargs(kwargs))
+    async def invoke_function(*args, **kwargs):
+        if validation_model is not None:
+            # Raises ToolParameterValidationError before the function runs;
+            # converts dicts into validated nested Pydantic model instances.
+            kwargs = validate_tool_kwargs(kwargs, validation_model, sig, type_hints, function.__name__)
+        else:
+            kwargs = coerce_primitive_kwargs(kwargs, sig, type_hints)
+        if inspect.iscoroutinefunction(function):
+            return await partial_func(*args, **kwargs)
+        return partial_func(*args, **kwargs)
+
+    # wrap the functools.partial as python-genai has trouble with it
+    # https://github.com/googleapis/python-genai/issues/907
+    async def new_function(*args, **kwargs):
+        return await invoke_function(*args, **kwargs)
 
     update_wrapper(new_function, function)
     new_function.__signature__ = new_sig
