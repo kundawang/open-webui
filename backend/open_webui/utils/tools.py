@@ -832,11 +832,16 @@ async def get_builtin_tools(
             )
 
     # Chats tools - search chat history
-    if is_builtin_tool_enabled('chats'):
+    chats_enabled = is_builtin_tool_enabled('chats')
+    if chats_enabled:
         builtin_functions.extend([search_chats, view_chat])
 
     # Users tools - search the user directory (e.g. to resolve @mentions)
-    if is_builtin_tool_enabled('users'):
+    # Legacy model configs only had 'chats', which covered both chat history
+    # and the user directory. Fall back to it when 'users' is unset so an old
+    # config that disabled the combined category doesn't silently re-enable
+    # user search.
+    if is_builtin_tool_enabled('users', chats_enabled):
         builtin_functions.append(search_users)
 
     if (

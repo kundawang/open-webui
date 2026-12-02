@@ -1719,7 +1719,7 @@ async def search_users(
 
     :param query: Name or email to search for
     :param count: Maximum results to return (default: 5, maximum: 20)
-    :return: JSON list of users with id, name, email, and mention token
+    :return: JSON list of mentionable users with id, name, and mention token
     """
     if not __user__ or __user__.get('role') not in {'user', 'admin'}:
         return JSONCodec.dumps({'error': 'Verified user context required'})
@@ -1730,11 +1730,10 @@ async def search_users(
             sort={'order_by': 'name', 'direction': 'asc'},
             limit=max(1, min(count, 20)),
         )
+        # Only the fields needed to mention someone; emails and other profile
+        # data are not exposed to the model.
         return JSONCodec.dumps(
-            [
-                {'id': user.id, 'name': user.name, 'email': user.email, 'mention': f'<@U:{user.id}>'}
-                for user in result['users']
-            ],
+            [{'id': user.id, 'name': user.name, 'mention': f'<@U:{user.id}>'} for user in result['users']],
             ensure_ascii=False,
         )
     except Exception:
