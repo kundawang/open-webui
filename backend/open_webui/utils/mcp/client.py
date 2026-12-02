@@ -11,7 +11,13 @@ from jsonschema import Draft202012Validator, FormatChecker
 from mcp import Client
 from mcp.client import advertise
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import ElicitRequestFormParams, ElicitResult
+from mcp.types import (
+    CallToolRequest,
+    CallToolRequestParams,
+    CallToolResult,
+    ElicitRequestFormParams,
+    ElicitResult,
+)
 from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL,
     AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER,
@@ -26,6 +32,7 @@ from open_webui.utils.mcp.apps import (
     ui_metadata,
     ui_resource_uri,
 )
+from open_webui.utils.mcp.output_validation import MCPOutputSchemaError, collect_output_schema_issues
 from referencing import Registry
 
 log = logging.getLogger(__name__)
@@ -209,7 +216,11 @@ class MCPClient:
 
             input_schema = tool.input_schema
 
-            # TODO: handle output_schema if needed
+            # outputSchema is kept in self.tool_definitions (serialized above)
+            # and enforced against structuredContent in call_tool, before the
+            # result reaches the model context. It is deliberately not copied
+            # into tool_specs: that spec is sent to providers as the function
+            # definition, which only accepts the input parameters schema.
 
             tool_specs.append({'name': name, 'description': description, 'parameters': input_schema})
 
@@ -227,7 +238,25 @@ class MCPClient:
         if AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER is not None and AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER > 0:
             tool_call_timeout = AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER
 
-        result = await self.client.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
+        # Issue the tools/call request through the session's raw request seam
+        # instead of ClientSession.call_tool: the MCP SDK validates
+        # structuredContent against the cached outputSchema itself and raises a
+        # RuntimeError whose jsonschema rendering embeds the rejected values
+        # (so secrets in an invalid result would leak into the model context),
+        # and it withholds the CallToolResult needed for the MCP App embed.
+        # Open WebUI performs the authoritative, value-free validation in
+        # call_tool() and keeps the raw result for the app UI. The session's
+        # call-tool adapter preserves the SDK's result-shape parsing (including
+        # input-required/claimed arms) and the request stamp carries the same
+        # protocol headers as the wrapped call.
+        session = self.client.session
+        request = CallToolRequest(params=CallToolRequestParams(name=function_name, arguments=function_args))
+        result_type = getattr(session, '_call_tool_adapter', CallToolResult)
+        result = await session.send_request(
+            request,
+            result_type,
+            request_read_timeout_seconds=tool_call_timeout,
+        )
         if not result:
             raise Exception('No result returned from MCP tool call.')
 
@@ -235,21 +264,51 @@ class MCPClient:
 
     async def call_tool(self, function_name: str, function_args: dict) -> list[dict] | MCPAppResult:
         raw = await self.call_tool_raw(function_name, function_args)
+        # Normalization preserves the existing content-block handling and raises
+        # for servers that flag the call itself as an error.
         context = self.normalize_tool_result(raw)
         tool = self.tool_definitions.get(function_name, {})
+
+        # Validate structuredContent against the tool's declared outputSchema
+        # before anything reaches the model context. Tools without an
+        # outputSchema (and results that only carry text/image blocks) are
+        # untouched. Diagnostics are value-free (see output_validation).
+        validation_error: Optional[MCPOutputSchemaError] = None
+        output_schema = tool.get('outputSchema') or tool.get('output_schema')
+        structured_content = raw.get('structuredContent')
+        if isinstance(output_schema, dict) and structured_content is not None:
+            issues = collect_output_schema_issues(output_schema, structured_content)
+            if issues:
+                validation_error = MCPOutputSchemaError(function_name, issues, server_name=self.server_name)
+                log.warning(
+                    "MCP tool '%s' on server '%s' returned structuredContent failing outputSchema: %s",
+                    function_name,
+                    self.server_name or '',
+                    ', '.join(f'{issue.path} [{issue.rule}]' for issue in issues[:10]),
+                )
+
         if not ui_resource_uri(tool):
+            # The middleware turns this into the tool-error message the model
+            # receives; the invalid structured payload never enters context.
+            if validation_error is not None:
+                raise validation_error
             return context
-        return MCPAppResult(
-            embed={
-                'type': 'mcp_app',
-                'server_id': self.server_name,
-                'tool_name': function_name,
-                'binding': app_binding(self.server_name, function_name),
-                'arguments': function_args,
-                'result': raw,
-            },
-            context=context,
-        )
+
+        embed = {
+            'type': 'mcp_app',
+            'server_id': self.server_name,
+            'tool_name': function_name,
+            'binding': app_binding(self.server_name, function_name),
+            'arguments': function_args,
+            # The original result stays available to the MCP App UI even when
+            # its structured content fails validation.
+            'result': raw,
+        }
+        if validation_error is not None:
+            # The app keeps rendering from embed['result']; the model context
+            # only contains the sanitized validation diagnostic.
+            context = [{'type': 'text', 'text': str(validation_error)}]
+        return MCPAppResult(embed=embed, context=context)
 
     @staticmethod
     def normalize_tool_result(result_dict: dict) -> list[dict]:
