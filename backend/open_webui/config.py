@@ -603,6 +603,9 @@ WEAVIATE_API_KEY = os.getenv('WEAVIATE_API_KEY')
 WEAVIATE_HTTP_SECURE = os.getenv('WEAVIATE_HTTP_SECURE', 'false').lower() == 'true'
 WEAVIATE_GRPC_SECURE = os.getenv('WEAVIATE_GRPC_SECURE', 'false').lower() == 'true'
 WEAVIATE_SKIP_INIT_CHECKS = os.getenv('WEAVIATE_SKIP_INIT_CHECKS', 'false').lower() == 'true'
+ENABLE_WEAVIATE_MULTITENANCY_MODE = os.getenv('ENABLE_WEAVIATE_MULTITENANCY_MODE', 'false').lower() == 'true'
+# Hyphens not allowed, need to use underscores in collection names
+WEAVIATE_COLLECTION_PREFIX = os.getenv('WEAVIATE_COLLECTION_PREFIX', 'open_webui')
 
 # OpenSearch
 OPENSEARCH_URI = os.getenv('OPENSEARCH_URI', 'https://localhost:9200')
