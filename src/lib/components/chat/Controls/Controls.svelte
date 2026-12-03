@@ -8,13 +8,32 @@
 	import Valves from '$lib/components/chat/Controls/Valves.svelte';
 	import FileItem from '$lib/components/common/FileItem.svelte';
 	import Collapsible from '$lib/components/common/Collapsible.svelte';
+	import Switch from '$lib/components/common/Switch.svelte';
 
-	import { config, user, settings } from '$lib/stores';
+	import { config, user, settings, models as modelsStore } from '$lib/stores';
 	export let models = [];
 	export let chatFiles = [];
 	export let params: Record<string, any> = {};
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
 	export let embed = false;
+	// Per-chat switches for sensitive builtin tool categories. The server
+	// intersects them with the model's own builtinTools setting on every request.
+	export let chatBuiltinTools: Record<string, boolean> = {
+		chats: true,
+		knowledge: true,
+		notes: true
+	};
+	export let onBuiltinToolToggle: (category: string, value: boolean) => void = () => {};
+
+	const BUILTIN_TOOL_CATEGORIES = ['chats', 'knowledge', 'notes'];
+	// A category can be toggled only when at least one selected model allows it;
+	// otherwise the switch would have no effect (the model already disables it).
+	$: selectedModelList = (models ?? [])
+		.map((id) => ($modelsStore ?? []).find((model) => model.id === id))
+		.filter(Boolean);
+	const modelAllowsCategory = (category: string): boolean =>
+		selectedModelList.length === 0 ||
+		selectedModelList.some((model) => (model?.info?.meta?.builtinTools?.[category] ?? true));
 
 	// Persist collapsible section open/close state
 	const getOpen = (key: string, fallback = true): boolean => {
@@ -27,6 +46,7 @@
 
 	let showFiles = getOpen('files');
 	let showValves = getOpen('valves', false);
+	let showBuiltinTools = getOpen('builtinTools');
 	let showSystemPrompt = getOpen('systemPrompt');
 	let showAdvancedParams = false;
 
@@ -106,6 +126,42 @@
 					</div>
 				</Collapsible>
 			{/if}
+
+			<Collapsible
+				title={$i18n.t('chat.controls.builtinTools.title')}
+				bind:open={showBuiltinTools}
+				onChange={setOpen('builtinTools')}
+				buttonClassName={compactSectionButtonClass}
+				chevronClassName="size-2.5"
+				chevronStrokeWidth="2"
+			>
+				<div class="flex flex-col gap-2 pt-1 pb-1 text-xs" slot="content">
+					<div class="text-gray-500 dark:text-gray-400">
+						{$i18n.t('chat.controls.builtinTools.description')}
+					</div>
+					{#each BUILTIN_TOOL_CATEGORIES as category}
+						{@const allowed = modelAllowsCategory(category)}
+						<div class="flex items-center justify-between gap-2">
+							<div class="flex flex-col">
+								<span id={`chat-builtin-tools-${category}-label`}>
+									{$i18n.t(`settings.admin.models.builtinTools.${category}.label`)}
+								</span>
+								{#if !allowed}
+									<span class="text-gray-400 dark:text-gray-500">
+										{$i18n.t('chat.controls.builtinTools.disabledByModel')}
+									</span>
+								{/if}
+							</div>
+							<Switch
+								state={allowed && (chatBuiltinTools?.[category] ?? true)}
+								disabled={!allowed}
+								ariaLabelledbyId={`chat-builtin-tools-${category}-label`}
+								on:change={(e) => onBuiltinToolToggle(category, e.detail)}
+							/>
+						</div>
+					{/each}
+				</div>
+			</Collapsible>
 
 			{#if $user?.role === 'admin' || ($user?.permissions.chat?.system_prompt ?? true)}
 				<Collapsible

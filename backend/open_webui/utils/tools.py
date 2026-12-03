@@ -683,6 +683,18 @@ async def get_builtin_tools(
         builtin_tools = model.get('info', {}).get('meta', {}).get('builtinTools', {})
         return builtin_tools.get(category, default)
 
+    # Per-chat toggles (features.builtin_tools) let the user temporarily disable
+    # sensitive builtin categories for the current chat. They are client-supplied,
+    # so they may only NARROW the model-level builtinTools setting: both are
+    # re-checked here server-side, and a forged `true` cannot re-enable a
+    # category the model disables. Missing entries default to the model setting.
+    chat_builtin_tools = features.get('builtin_tools')
+    if not isinstance(chat_builtin_tools, dict):
+        chat_builtin_tools = {}
+
+    def is_chat_builtin_tool_enabled(category: str) -> bool:
+        return bool(chat_builtin_tools.get(category, True))
+
     # Helper to check user-level feature permission (admins always pass)
     user = extra_params.get('__user__', {})
     config = await Config.get_many(
@@ -788,7 +800,7 @@ async def get_builtin_tools(
     # If model has attached knowledge (any type), only provide query_knowledge_files
     # Otherwise, provide all KB browsing tools
     model_knowledge = get_attached_knowledge(model, metadata)
-    if is_builtin_tool_enabled('knowledge'):
+    if is_builtin_tool_enabled('knowledge') and is_chat_builtin_tool_enabled('knowledge'):
         from open_webui.env import ENABLE_KB_EXEC
 
         if ENABLE_KB_EXEC:
@@ -828,7 +840,7 @@ async def get_builtin_tools(
             )
 
     # Chats tools - search chat history and the user directory
-    if is_builtin_tool_enabled('chats'):
+    if is_builtin_tool_enabled('chats') and is_chat_builtin_tool_enabled('chats'):
         builtin_functions.extend([search_chats, view_chat, search_users])
 
     if (
@@ -913,8 +925,13 @@ async def get_builtin_tools(
         builtin_functions.append(execute_code)
 
     # Notes tools - search, view, create, and update user's notes
+    # Note chats keep their notes tools regardless of the per-chat toggle;
+    # editing the note is their whole purpose.
     if is_note_chat or (
-        is_builtin_tool_enabled('notes') and config.get('notes.enable') and await has_user_permission('notes')
+        is_builtin_tool_enabled('notes')
+        and is_chat_builtin_tool_enabled('notes')
+        and config.get('notes.enable')
+        and await has_user_permission('notes')
     ):
         builtin_functions.extend([search_notes, view_note, write_note, replace_note_content])
 

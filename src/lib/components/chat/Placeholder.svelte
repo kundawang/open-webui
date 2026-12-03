@@ -71,6 +71,12 @@
 	export let selectedVideoModelId = '';
 	export let codeInterpreterEnabled = false;
 	export let webSearchEnabled = false;
+	export let chatBuiltinTools: Record<string, boolean> = {
+		chats: true,
+		knowledge: true,
+		notes: true
+	};
+	export let onBuiltinToolToggle: (category: string, value: boolean) => void = () => {};
 	export let toolApprovalMode = 'full';
 	export let onToolApprovalModeChange: Function = () => {};
 	export let oauthRedirectHandler: Function = () => {};
@@ -157,6 +163,8 @@
 		bind:videoGenerationEnabled
 		bind:selectedVideoModelId
 		bind:codeInterpreterEnabled
+		{chatBuiltinTools}
+		{onBuiltinToolToggle}
 		bind:webSearchEnabled
 		bind:atSelectedModel
 		bind:showCommands

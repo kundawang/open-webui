@@ -25,6 +25,12 @@
 	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
+	export let chatBuiltinTools: Record<string, boolean> = {
+		chats: true,
+		knowledge: true,
+		notes: true
+	};
+	export let onBuiltinToolToggle: (category: string, value: boolean) => void = () => {};
 	let controlsOpen = false;
 	$: controlsAllowed = $user?.role === 'admin' || ($user?.permissions?.chat?.controls ?? true);
 	let saving = false;
@@ -227,7 +233,15 @@
 						</button>
 						{#if controlsOpen}
 							<div class="px-1.5 pb-1">
-								<Controls embed={true} bind:chatFiles bind:params {onParamChange} />
+								<Controls
+									embed={true}
+									bind:chatFiles
+									bind:params
+									{onParamChange}
+									models={selectedModels}
+									{chatBuiltinTools}
+									{onBuiltinToolToggle}
+								/>
 							</div>
 						{/if}
 					{/if}

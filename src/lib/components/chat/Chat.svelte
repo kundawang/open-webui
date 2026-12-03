@@ -475,6 +475,11 @@
 	let selectedVideoModelId = '';
 	let webSearchEnabled = false;
 	let codeInterpreterEnabled = false;
+	// Per-chat switches for sensitive builtin tool categories (other chats,
+	// knowledge bases, notes). Defaults follow the model's allowed categories;
+	// the server re-checks them against the model on every request.
+	const DEFAULT_CHAT_BUILTIN_TOOLS = { chats: true, knowledge: true, notes: true };
+	let chatBuiltinTools = { ...DEFAULT_CHAT_BUILTIN_TOOLS };
 	let webSearchActive = false;
 	let showWebSearchConfirm = false;
 	let pendingWebSearchPrompt: string | null = null;
@@ -1063,6 +1068,7 @@
 		webSearchEnabled = false;
 		imageGenerationEnabled = false;
 		codeInterpreterEnabled = false;
+		chatBuiltinTools = { ...DEFAULT_CHAT_BUILTIN_TOOLS };
 		selectedImageModelId = '';
 		videoGenerationEnabled = false;
 		selectedVideoModelId = '';
@@ -1108,6 +1114,7 @@
 		webSearchEnabled = false;
 		imageGenerationEnabled = false;
 		codeInterpreterEnabled = false;
+		chatBuiltinTools = { ...DEFAULT_CHAT_BUILTIN_TOOLS };
 		selectedImageModelId = '';
 		videoGenerationEnabled = false;
 		selectedVideoModelId = '';
@@ -1209,6 +1216,7 @@
 		webSearchEnabled = false;
 		imageGenerationEnabled = false;
 		codeInterpreterEnabled = false;
+		chatBuiltinTools = { ...DEFAULT_CHAT_BUILTIN_TOOLS };
 		selectedImageModelId = '';
 		videoGenerationEnabled = false;
 		selectedVideoModelId = '';
@@ -3402,6 +3410,12 @@
 				params = structuredClone(chatContent?.params ?? {});
 				delete params.note_id;
 				chatFiles = structuredClone(chatContent?.files ?? []);
+				// Per-chat builtin tool switches saved with the chat; missing keys
+				// fall back to the defaults (which follow the model's allowed categories).
+				chatBuiltinTools = {
+					...DEFAULT_CHAT_BUILTIN_TOOLS,
+					...(chatContent?.builtinTools ?? {})
+				};
 
 				// Load tasks from chat-level DB field
 				chatTasks = chat?.tasks ?? [];
@@ -4943,7 +4957,11 @@
 					($user?.role === 'admin' || $user?.permissions?.features?.code_interpreter)
 						? codeInterpreterEnabled
 						: false,
-				web_search: webSearchActive
+				web_search: webSearchActive,
+				// Per-chat switches for sensitive builtin tool categories. The server
+				// intersects these with the model's own builtinTools setting, so they
+				// can only disable categories the model allows.
+				builtin_tools: { ...chatBuiltinTools }
 			};
 
 		if ($settings?.memory ?? $config?.features?.enable_memories ?? false) {
@@ -5561,6 +5579,7 @@
 					params: params,
 					history: _history,
 					files: chatFiles,
+					builtinTools: chatBuiltinTools,
 					messages: createMessagesList(_history, _history.currentId),
 					tags: [],
 					timestamp: Date.now()
@@ -5620,10 +5639,26 @@
 					models: selectedModels,
 					history: history,
 					messages: createMessagesList(history, history.currentId),
-					files: chatFiles
+					files: chatFiles,
+					builtinTools: chatBuiltinTools
 				});
 			}
 		}
+	};
+
+	// Per-chat builtin tool switches: update state and persist immediately so the
+	// choice survives save/continue even before the next message is sent.
+	const onBuiltinToolToggle = async (category: string, value: boolean) => {
+		chatBuiltinTools = { ...chatBuiltinTools, [category]: value };
+		if (isShared || !$chatId || $temporaryChat || isTemporaryChatId($chatId)) return;
+		const id = $chatId;
+		const res = await updateChatById(localStorage.token, id, {
+			builtinTools: chatBuiltinTools
+		}).catch((err) => {
+			console.error('[builtinTools autosave]', err);
+			return null;
+		});
+		if (res && $chatId === id) chat = res;
 	};
 
 	const saveParam = async (key: string, value: unknown) => {
@@ -6311,6 +6346,8 @@
 										bind:codeInterpreterEnabled
 										{pendingOAuthTools}
 										{oauthRedirectHandler}
+										{chatBuiltinTools}
+										{onBuiltinToolToggle}
 										bind:webSearchEnabled
 										bind:atSelectedModel
 										bind:showCommands
@@ -6433,6 +6470,8 @@
 										bind:codeInterpreterEnabled
 										{pendingOAuthTools}
 										{oauthRedirectHandler}
+										{chatBuiltinTools}
+										{onBuiltinToolToggle}
 										bind:webSearchEnabled
 										bind:atSelectedModel
 										bind:showCommands
@@ -6510,6 +6549,8 @@
 									bind:videoGenerationEnabled
 									bind:selectedVideoModelId
 									bind:codeInterpreterEnabled
+									{chatBuiltinTools}
+									{onBuiltinToolToggle}
 									bind:webSearchEnabled
 									bind:atSelectedModel
 									bind:showCommands

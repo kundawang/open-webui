@@ -263,6 +263,12 @@
 	export let selectedVideoModelId = '';
 	export let webSearchEnabled = false;
 	export let codeInterpreterEnabled = false;
+	export let chatBuiltinTools: Record<string, boolean> = {
+		chats: true,
+		knowledge: true,
+		notes: true
+	};
+	export let onBuiltinToolToggle: (category: string, value: boolean) => void = () => {};
 	export let toolApprovalMode = 'full';
 	export let onToolApprovalModeChange: Function = () => {};
 
@@ -3026,6 +3032,8 @@
 										bind:chatFiles
 										bind:params
 										{onParamChange}
+										{chatBuiltinTools}
+										{onBuiltinToolToggle}
 									/>
 
 									{#if isActive && (history.messages[history.currentId]?.user_id ?? $_user?.id) === $_user?.id && prompt === '' && files.length === 0}

@@ -2807,7 +2807,13 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         # Only inject when the request originates from the UI (identified by session_id).
         # API callers don't expect hidden tools; they can explicitly request tools via tool_ids.
         if use_builtin_tools:
-            if model_builtin_tools.get('knowledge', True):
+            # The per-chat toggle (features.builtin_tools) can only narrow the
+            # model-level setting; both are re-checked again in get_builtin_tools.
+            chat_builtin_tools = features.get('builtin_tools') if isinstance(features, dict) else None
+            chat_knowledge_enabled = (
+                chat_builtin_tools.get('knowledge', True) if isinstance(chat_builtin_tools, dict) else True
+            )
+            if model_builtin_tools.get('knowledge', True) and chat_knowledge_enabled:
                 from html import escape
 
                 knowledge_tags = []
