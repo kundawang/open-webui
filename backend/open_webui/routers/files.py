@@ -136,115 +136,136 @@ def _media_supported_for_extraction(
     return bool(content_extraction_engine and _matches_configured_mime_type(supported, content_type))
 
 
-async def process_uploaded_file(
+async def process_knowledge_file_pipeline(
     request,
-    file,
-    file_path,
+    *,
     file_item,
-    file_metadata,
+    content_type: Optional[str],
+    file_path: Optional[str],
+    file_metadata: dict,
     user,
     db: Optional[AsyncSession] = None,
 ):
-    async def _process_handler(db_session):
-        try:
-            if file_metadata.get('knowledge_id'):
-                await check_knowledge_upload_limits(
-                    file_metadata['knowledge_id'],
-                    1,
-                    file_size=(file_item.meta or {}).get('size'),
-                    exclude_file_ids=[file_item.id],
-                    db=db_session,
-                )
-            await Files.update_file_data_by_id(file_item.id, {'status': 'processing'}, db=db_session)
-            content_type = file.content_type
+    """Parse → per-file index → knowledge link → knowledge-collection index.
 
-            # Detect mis-labeled text files (e.g. .ts → video/mp2t)
-            if content_type and content_type.startswith(('image/', 'video/')):
-                if _is_text_file(file_path):
-                    content_type = 'text/plain'
+    This is the single execution body shared by the legacy BackgroundTasks
+    upload path and the persistent knowledge-job worker. It raises on failure
+    so callers can record attempts / leases / terminal state.
 
-            stt_supported = await Config.get('audio.stt.supported_content_types', [])
-            content_extraction_engine = await Config.get('rag.content_extraction_engine')
-            content_extraction_supported_media_mime_types = await Config.get(
-                'rag.content_extraction.supported_media_mime_types'
+    Stages are safe to re-run after a recovered lease: the knowledge link is
+    upserted idempotently and vector ingestion replaces the file's existing
+    chunks (deterministic ids + scoped delete), so a retry never duplicates
+    fragments.
+    """
+    file_metadata = file_metadata or {}
+
+    async with get_async_db_context(db) as db_session:
+        if file_metadata.get('knowledge_id'):
+            await check_knowledge_upload_limits(
+                file_metadata['knowledge_id'],
+                1,
+                file_size=(file_item.meta or {}).get('size'),
+                exclude_file_ids=[file_item.id],
+                db=db_session,
+            )
+        await Files.update_file_data_by_id(file_item.id, {'status': 'processing'}, db=db_session)
+
+        # Detect mis-labeled text files (e.g. .ts → video/mp2t)
+        if content_type and content_type.startswith(('image/', 'video/')):
+            if file_path and _is_text_file(file_path):
+                content_type = 'text/plain'
+
+        stt_supported = await Config.get('audio.stt.supported_content_types', [])
+        content_extraction_engine = await Config.get('rag.content_extraction_engine')
+        content_extraction_supported_media_mime_types = await Config.get(
+            'rag.content_extraction.supported_media_mime_types'
+        )
+
+        if content_type and strict_match_mime_type(stt_supported, content_type):
+            # Audio / STT-supported files → transcribe then index
+            file_path_processed = await asyncio.to_thread(Storage.get_file, file_path)
+            result = await transcribe(
+                request,
+                file_path_processed,
+                file_metadata,
+                user,
+            )
+            await index_file(
+                request,
+                ProcessFileForm(file_id=file_item.id, content=result.get('text', '')),
+                user=user,
+                db=db_session,
             )
 
-            if content_type and strict_match_mime_type(stt_supported, content_type):
-                # Audio / STT-supported files → transcribe then index
-                file_path_processed = await asyncio.to_thread(Storage.get_file, file_path)
-                result = await transcribe(
-                    request,
-                    file_path_processed,
-                    file_metadata,
-                    user,
-                )
-                await index_file(
-                    request,
-                    ProcessFileForm(file_id=file_item.id, content=result.get('text', '')),
-                    user=user,
-                    db=db_session,
-                )
-
-            elif (
-                content_type
-                and content_type.startswith(('image/', 'video/'))
-                and not _media_supported_for_extraction(
-                    content_extraction_engine, content_extraction_supported_media_mime_types, content_type
-                )
-            ):
-                if content_type.startswith('video/'):
-                    # Keep videos for multimodal processing; text extraction can time out detecting their encoding.
-                    log.info('Video file detected (%s), skipping text extraction', content_type)
-                else:
-                    raise Exception(f'File type {content_type} is not supported for processing')
-
+        elif (
+            content_type
+            and content_type.startswith(('image/', 'video/'))
+            and not _media_supported_for_extraction(
+                content_extraction_engine, content_extraction_supported_media_mime_types, content_type
+            )
+        ):
+            if content_type.startswith('video/'):
+                # Keep videos for multimodal processing; text extraction can time out detecting their encoding.
+                log.info('Video file detected (%s), skipping text extraction', content_type)
             else:
-                # Documents, or media files explicitly enabled for the
-                # configured content extraction engine.
-                if not content_type:
-                    log.info('File type %s is not provided, but trying to process anyway', file.content_type)
-                await index_file(
-                    request,
-                    ProcessFileForm(file_id=file_item.id),
-                    user=user,
-                    db=db_session,
-                )
+                raise Exception(f'File type {content_type} is not supported for processing')
 
-            # Auto-link to Knowledge Collection when uploaded from one (#24807).
-            # Mirrors POST /knowledge/{id}/file/add so linking doesn't depend
-            # on the frontend staying connected after upload.
-            knowledge_id = file_metadata.get('knowledge_id')
-            if knowledge_id:
-                try:
-                    # Gate like POST /knowledge/{id}/file/add: a client-supplied
-                    # metadata.knowledge_id must not let a non-writer attach files (CWE-862/863).
-                    knowledge = await Knowledges.get_knowledge_by_id(id=knowledge_id, db=db_session)
-                    can_write = bool(knowledge) and (
-                        knowledge.user_id == user.id
-                        or user.role == 'admin'
-                        or await AccessGrants.has_access(
-                            user_id=user.id,
-                            resource_type='knowledge',
-                            resource_id=knowledge.id,
-                            permission='write',
-                            db=db_session,
-                        )
+        else:
+            # Documents, or media files explicitly enabled for the
+            # configured content extraction engine.
+            if not content_type:
+                log.info('File type is not provided, but trying to process anyway')
+            await index_file(
+                request,
+                ProcessFileForm(file_id=file_item.id),
+                user=user,
+                db=db_session,
+            )
+
+        # Auto-link to Knowledge Collection when uploaded from one (#24807).
+        # Mirrors POST /knowledge/{id}/file/add so linking doesn't depend
+        # on the frontend staying connected after upload.
+        knowledge_id = file_metadata.get('knowledge_id')
+        if knowledge_id:
+            try:
+                # Gate like POST /knowledge/{id}/file/add: a client-supplied
+                # metadata.knowledge_id must not let a non-writer attach files (CWE-862/863).
+                knowledge = await Knowledges.get_knowledge_by_id(id=knowledge_id, db=db_session)
+                can_write = bool(knowledge) and (
+                    knowledge.user_id == user.id
+                    or user.role == 'admin'
+                    or await AccessGrants.has_access(
+                        user_id=user.id,
+                        resource_type='knowledge',
+                        resource_id=knowledge.id,
+                        permission='write',
+                        db=db_session,
                     )
-                    if not can_write:
-                        log.warning(
-                            f'Refusing to auto-link file {file_item.id} to knowledge '
-                            f'{knowledge_id}: user {user.id} lacks write access'
+                )
+                if not can_write:
+                    log.warning(
+                        f'Refusing to auto-link file {file_item.id} to knowledge '
+                        f'{knowledge_id}: user {user.id} lacks write access'
+                    )
+                else:
+                    directory_id = file_metadata.get('directory_id') or None
+                    if directory_id:
+                        directory = await Knowledges.get_directory_by_id(directory_id, db=db_session)
+                        if not directory or directory.knowledge_id != knowledge_id:
+                            log.warning(
+                                'Ignoring directory %s: not a directory of knowledge %s', directory_id, knowledge_id
+                            )
+                            directory_id = None
+
+                    # Idempotent link: a recovered job may already have committed
+                    # the knowledge_file row before the previous attempt died.
+                    if await Knowledges.has_file(knowledge_id=knowledge_id, file_id=file_item.id, db=db_session):
+                        log.info(
+                            'File %s already linked to knowledge %s; reusing existing link',
+                            file_item.id,
+                            knowledge_id,
                         )
                     else:
-                        directory_id = file_metadata.get('directory_id') or None
-                        if directory_id:
-                            directory = await Knowledges.get_directory_by_id(directory_id, db=db_session)
-                            if not directory or directory.knowledge_id != knowledge_id:
-                                log.warning(
-                                    'Ignoring directory %s: not a directory of knowledge %s', directory_id, knowledge_id
-                                )
-                                directory_id = None
-
                         knowledge_file = await Knowledges.add_file_to_knowledge_by_id(
                             knowledge_id=knowledge_id,
                             file_id=file_item.id,
@@ -254,41 +275,60 @@ async def process_uploaded_file(
                         )
                         if not knowledge_file:
                             raise Exception(f'Failed to link file {file_item.id} to knowledge {knowledge_id}')
-                        try:
-                            await index_file(
-                                request,
-                                ProcessFileForm(file_id=file_item.id, collection_name=knowledge_id),
-                                user=user,
-                                db=db_session,
-                            )
-                        except Exception:
-                            await Knowledges.remove_file_from_knowledge_by_id(knowledge_id, file_item.id, db=db_session)
-                            raise
-                        log.info('Linked file %s to knowledge %s', file_item.id, knowledge_id)
-                except Exception as e:
-                    log.warning(f'Failed to link file {file_item.id} to knowledge {knowledge_id}: {e}')
-                    raise
+                    try:
+                        await index_file(
+                            request,
+                            ProcessFileForm(file_id=file_item.id, collection_name=knowledge_id),
+                            user=user,
+                            db=db_session,
+                        )
+                    except Exception:
+                        await Knowledges.remove_file_from_knowledge_by_id(knowledge_id, file_item.id, db=db_session)
+                        raise
+                    log.info('Linked file %s to knowledge %s', file_item.id, knowledge_id)
+            except Exception as e:
+                log.warning(f'Failed to link file {file_item.id} to knowledge {knowledge_id}: {e}')
+                raise
 
-            # Completion includes the durable knowledge link, when requested.
-            await Files.update_file_data_by_id(file_item.id, {'status': 'completed', 'error': None}, db=db_session)
+        # Completion includes the durable knowledge link, when requested.
+        await Files.update_file_data_by_id(file_item.id, {'status': 'completed', 'error': None}, db=db_session)
 
-        except Exception as e:
-            log.error(f'Error processing file: {file_item.id}')
-            await Files.update_file_data_by_id(
-                file_item.id,
-                {
-                    'status': 'failed',
-                    'error': str(e.detail) if hasattr(e, 'detail') else str(e),
-                },
-                db=db_session,
-            )
 
+async def process_uploaded_file(
+    request,
+    file,
+    file_path,
+    file_item,
+    file_metadata,
+    user,
+    db: Optional[AsyncSession] = None,
+):
+    """Legacy BackgroundTasks wrapper: run the shared pipeline and record a
+    failed file status without propagating (the upload HTTP call has already
+    returned). The persistent job worker uses
+    :func:`process_knowledge_file_pipeline` directly so it can track attempts
+    and leases."""
+    content_type = getattr(file, 'content_type', None)
     try:
-        if db:
-            await _process_handler(db)
-        else:
-            async with get_async_db_context() as db_session:
-                await _process_handler(db_session)
+        await process_knowledge_file_pipeline(
+            request,
+            file_item=file_item,
+            content_type=content_type if isinstance(content_type, str) else None,
+            file_path=file_path,
+            file_metadata=file_metadata,
+            user=user,
+            db=db,
+        )
+    except Exception as e:
+        log.error(f'Error processing file: {file_item.id}')
+        await Files.update_file_data_by_id(
+            file_item.id,
+            {
+                'status': 'failed',
+                'error': str(e.detail) if hasattr(e, 'detail') else str(e),
+            },
+            db=db,
+        )
     finally:
         _cleanup_local_cache(file_path)
 
@@ -469,6 +509,43 @@ async def upload_file_handler(
                 await Channels.add_file_to_channel_by_id(channel.id, file_item.id, user.id, db=db)
 
         if process:
+            # Knowledge uploads are handed to the durable job queue: the HTTP
+            # response returns immediately (same payload as before) while the
+            # recoverable worker parses/ingests with leases, attempts and a
+            # concurrency cap. A restart reclaims only expired/lost leases.
+            job = None
+            job_settings = None
+            if knowledge_id:
+                from open_webui.utils.knowledge_jobs import (
+                    enqueue_knowledge_job,
+                    get_knowledge_job_manager,
+                    get_settings as get_knowledge_job_settings,
+                )
+
+                job_settings = get_knowledge_job_settings()
+                if job_settings.enabled:
+                    job = await enqueue_knowledge_job(
+                        knowledge_id=knowledge_id,
+                        file_id=file_item.id,
+                        user_id=user.id,
+                        directory_id=file_metadata.get('directory_id') or None,
+                    )
+                    manager = get_knowledge_job_manager()
+                    manager.start(request.app)
+                    manager.kick()
+
+            if job is not None and job_settings is not None and job_settings.enabled:
+                if background_tasks and process_in_background:
+                    # The persistent worker owns execution; keep the original
+                    # upload response contract unchanged.
+                    return {'status': True, **file_item.model_dump()}
+
+                # Synchronous mode (process_in_background=false) or a direct
+                # handler call without BackgroundTasks: run this job inline.
+                manager = get_knowledge_job_manager()
+                await manager.run_job_now(request.app, job.id)
+                return {'status': True, **file_item.model_dump()}
+
             if background_tasks and process_in_background:
 
                 async def _background_handler():

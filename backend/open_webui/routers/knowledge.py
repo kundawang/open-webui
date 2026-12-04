@@ -32,6 +32,12 @@ from open_webui.models.knowledge import (
     Knowledges,
     KnowledgeUserResponse,
 )
+from open_webui.models.knowledge_jobs import (
+    KnowledgeFileJobListResponse,
+    KnowledgeFileJobModel,
+    KnowledgeFileJobs,
+)
+from open_webui.utils.knowledge_jobs import enqueue_knowledge_job, get_knowledge_job_manager
 from open_webui.models.models import ModelForm, Models
 from open_webui.retrieval.external import (
     get_vector_store_ids,
@@ -1609,6 +1615,163 @@ async def add_file_to_knowledge_by_id(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
+
+
+# Knowledge File Processing Jobs
+# Durable queue state (pending / retry / processing / terminal) for the
+# recoverable parser+ingest worker. The legacy /files/pending endpoint keeps
+# its original shape; these endpoints expose attempts, leases and errors.
+
+
+async def _verify_knowledge_read_access(id: str, user, db: AsyncSession) -> KnowledgeResponse:
+    knowledge = await Knowledges.get_knowledge_by_id(id=id, db=db)
+    if not knowledge:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+    if not (
+        user.role == 'admin'
+        or knowledge.user_id == user.id
+        or await AccessGrants.has_access(
+            user_id=user.id,
+            resource_type='knowledge',
+            resource_id=knowledge.id,
+            permission='read',
+            db=db,
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
+    return knowledge
+
+
+@router.get('/{id}/jobs', response_model=KnowledgeFileJobListResponse)
+async def list_knowledge_file_jobs(
+    id: str,
+    status: Optional[str] = Query(
+        None,
+        description='Raw job status filter: pending, leased, retrying, succeeded, failed.',
+    ),
+    state: Optional[str] = Query(
+        None,
+        description='User-facing bucket filter: pending, processing, retry, succeeded, failed.',
+    ),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """List persistent processing jobs for a knowledge base.
+
+    Each item carries the lifecycle status, the coarse user-facing ``state``
+    (待处理/处理中/重试/终态), attempt count, lease metadata and the last
+    error. ``counts`` aggregates every state for the UI badges.
+    """
+    await _verify_knowledge_read_access(id, user, db)
+    if status is not None and status not in {'pending', 'leased', 'retrying', 'succeeded', 'failed'}:
+        raise HTTPException(status_code=400, detail='Invalid status filter.')
+    if state is not None and state not in {'pending', 'processing', 'retry', 'succeeded', 'failed'}:
+        raise HTTPException(status_code=400, detail='Invalid state filter.')
+
+    items, total, counts = await KnowledgeFileJobs.list_for_knowledge(
+        id,
+        status=status,
+        state=state,
+        limit=limit,
+        offset=offset,
+        db=db,
+    )
+    return KnowledgeFileJobListResponse(items=items, total=total, counts=counts)
+
+
+@router.get('/{id}/jobs/stats')
+async def get_knowledge_file_job_stats(
+    id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Aggregate job counts by raw status and user-facing state."""
+    await _verify_knowledge_read_access(id, user, db)
+    return await KnowledgeFileJobs.counts_for_knowledge(id, db=db)
+
+
+@router.post('/{id}/jobs/{job_id}/retry', response_model=KnowledgeFileJobModel)
+async def retry_knowledge_file_job(
+    id: str,
+    job_id: str,
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Manually requeue a failed (or waiting) job with a fresh attempt budget."""
+    await _verify_knowledge_write_access(id, user, db)
+
+    job = await KnowledgeFileJobs.get_by_id(job_id, db=db)
+    if not job or job.knowledge_id != id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    reset = await KnowledgeFileJobs.reset_for_retry(job_id, db=db)
+    if reset is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Job is currently leased by a running worker; wait for it to finish.',
+        )
+
+    manager = get_knowledge_job_manager()
+    manager.start(request.app)
+    manager.kick()
+    return reset
+
+
+@router.post('/{id}/files/retry', response_model=KnowledgeFileJobModel)
+async def retry_knowledge_file_by_id(
+    id: str,
+    form_data: KnowledgeFileIdForm,
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Retry processing for a file already associated with this knowledge base.
+
+    Convenience keyed by ``file_id`` (the upload response / file list carry
+    that id). Creates the job if none exists yet (e.g. jobs were disabled at
+    upload time).
+    """
+    await _verify_knowledge_write_access(id, user, db)
+
+    file = await Files.get_file_by_id(form_data.file_id, db=db)
+    if not file:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    job = await KnowledgeFileJobs.get_by_file(id, form_data.file_id, db=db)
+    if job is None:
+        job = await enqueue_knowledge_job(
+            knowledge_id=id,
+            file_id=form_data.file_id,
+            user_id=user.id,
+            directory_id=form_data.directory_id,
+        )
+    else:
+        reset = await KnowledgeFileJobs.reset_for_retry(job.id, db=db)
+        if reset is not None:
+            job = reset
+        else:
+            # The job is currently leased; return its live state.
+            job = await KnowledgeFileJobs.get_by_id(job.id, db=db)
+
+    manager = get_knowledge_job_manager()
+    manager.start(request.app)
+    manager.kick()
+    return job
 
 
 @router.post('/{id}/file/update', response_model=KnowledgeFilesResponse | None)

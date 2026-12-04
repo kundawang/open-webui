@@ -455,6 +455,14 @@ async def lifespan(app: FastAPI):
 
     app.state.scheduler_worker_loop = asyncio.create_task(scheduler_worker_loop(app))
 
+    # Persistent knowledge-file processing queue: startup recovery reclaims
+    # leases lost to a previous process; the loop enforces the parse concurrency
+    # cap and drains due jobs with attempts/backoff.
+    from open_webui.utils.knowledge_jobs import knowledge_job_manager
+
+    app.state.knowledge_job_manager = knowledge_job_manager
+    knowledge_job_manager.start(app)
+
     if await Config.get('models.base_models_cache'):
         try:
             await get_all_models(
@@ -551,6 +559,13 @@ async def lifespan(app: FastAPI):
     app.state.periodic_usage_pool_cleanup.cancel()
     app.state.periodic_session_pool_cleanup.cancel()
     app.state.scheduler_worker_loop.cancel()
+
+    # Gracefully release this process's job leases so a restart reclaims them
+    # immediately; in-flight pipelines are cancelled and re-run idempotently.
+    try:
+        await knowledge_job_manager.stop()
+    except Exception:
+        log.exception('Error stopping knowledge file job worker')
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 

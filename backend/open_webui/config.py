@@ -897,6 +897,11 @@ EXTERNAL_DOCUMENT_LOADER_URL = os.getenv('EXTERNAL_DOCUMENT_LOADER_URL', '')
 
 EXTERNAL_DOCUMENT_LOADER_API_KEY = os.getenv('EXTERNAL_DOCUMENT_LOADER_API_KEY', '')
 
+# Per-request timeout (seconds) for the slow external document parser. Without
+# a timeout a hung parser could pin a knowledge job's lease forever. 0/empty
+# disables the timeout (requests' default of waiting indefinitely).
+EXTERNAL_DOCUMENT_LOADER_TIMEOUT = os.getenv('EXTERNAL_DOCUMENT_LOADER_TIMEOUT', '300')
+
 external_document_loader_headers = os.getenv('EXTERNAL_DOCUMENT_LOADER_HEADERS', '')
 try:
     external_document_loader_headers = JSONCodec.loads(external_document_loader_headers)
@@ -3025,6 +3030,7 @@ DEFAULT_CONFIG = {
     'rag.external_document_loader_url': EXTERNAL_DOCUMENT_LOADER_URL,
     'rag.external_document_loader_api_key': EXTERNAL_DOCUMENT_LOADER_API_KEY,
     'rag.external_document_loader_headers': EXTERNAL_DOCUMENT_LOADER_HEADERS,
+    'rag.external_document_loader_timeout': EXTERNAL_DOCUMENT_LOADER_TIMEOUT,
     'rag.tika_server_url': TIKA_SERVER_URL,
     'rag.tika_server_version': TIKA_SERVER_VERSION,
     'rag.docling_server_url': DOCLING_SERVER_URL,

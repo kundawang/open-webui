@@ -289,6 +289,7 @@ RETRIEVAL_CONFIG_KEYS = {
     'EXA_MAX_CONTENT_LENGTH': 'web.search.exa_max_content_length',
     'EXTERNAL_DOCUMENT_LOADER_API_KEY': 'rag.external_document_loader_api_key',
     'EXTERNAL_DOCUMENT_LOADER_HEADERS': 'rag.external_document_loader_headers',
+    'EXTERNAL_DOCUMENT_LOADER_TIMEOUT': 'rag.external_document_loader_timeout',
     'EXTERNAL_DOCUMENT_LOADER_URL': 'rag.external_document_loader_url',
     'EXTERNAL_WEB_LOADER_API_KEY': 'web.loader.external_web_loader_api_key',
     'EXTERNAL_WEB_LOADER_URL': 'web.loader.external_web_loader_url',
@@ -645,6 +646,7 @@ async def get_rag_config(request: Request, user=Depends(get_admin_user)):
         'EXTERNAL_DOCUMENT_LOADER_URL': config['rag.external_document_loader_url'],
         'EXTERNAL_DOCUMENT_LOADER_API_KEY': config['rag.external_document_loader_api_key'],
         'EXTERNAL_DOCUMENT_LOADER_HEADERS': config['rag.external_document_loader_headers'],
+        'EXTERNAL_DOCUMENT_LOADER_TIMEOUT': config['rag.external_document_loader_timeout'],
         'TIKA_SERVER_URL': config['rag.tika_server_url'],
         'TIKA_SERVER_VERSION': config['rag.tika_server_version'],
         'DOCLING_SERVER_URL': config['rag.docling_server_url'],
@@ -896,6 +898,7 @@ class ConfigForm(BaseModel):
     EXTERNAL_DOCUMENT_LOADER_URL: str | None = None
     EXTERNAL_DOCUMENT_LOADER_API_KEY: str | None = None
     EXTERNAL_DOCUMENT_LOADER_HEADERS: dict | None = None
+    EXTERNAL_DOCUMENT_LOADER_TIMEOUT: str | int | None = None
 
     TIKA_SERVER_URL: str | None = None
     TIKA_SERVER_VERSION: str | None = None
@@ -1114,6 +1117,7 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
         'EXTERNAL_DOCUMENT_LOADER_URL': config['rag.external_document_loader_url'],
         'EXTERNAL_DOCUMENT_LOADER_API_KEY': config['rag.external_document_loader_api_key'],
         'EXTERNAL_DOCUMENT_LOADER_HEADERS': config['rag.external_document_loader_headers'],
+        'EXTERNAL_DOCUMENT_LOADER_TIMEOUT': config['rag.external_document_loader_timeout'],
         'TIKA_SERVER_URL': config['rag.tika_server_url'],
         'TIKA_SERVER_VERSION': config['rag.tika_server_version'],
         'DOCLING_SERVER_URL': config['rag.docling_server_url'],
@@ -1525,6 +1529,17 @@ def _chunk_docs(
     return texts, metadatas
 
 
+def _stable_chunk_id(file_id: str, chunk_index: int, text: str) -> str:
+    """Deterministic vector id for one of a file's chunks.
+
+    Derived from ``(file_id, global chunk index, chunk text)`` so a repeated
+    parse+ingest of the same job (lease reclaim / retry) addresses the same
+    vectors instead of minting random ids and accumulating duplicate chunks.
+    """
+    digest = calculate_sha256_string(f'{file_id}\x00{chunk_index}\x00{text}')
+    return f'kfchunk-{digest}'
+
+
 async def save_docs_to_vector_db(
     request: Request,
     docs: list[Document],
@@ -1540,6 +1555,8 @@ async def save_docs_to_vector_db(
         _chunk_docs, request, docs, collection_name, config, metadata=metadata, split=split
     )
 
+    chunk_file_id = (metadata or {}).get('file_id')
+
     try:
         if await ASYNC_VECTOR_DB_CLIENT.has_collection(collection_name=collection_name):
             log.info('collection %s already exists', collection_name)
@@ -1550,6 +1567,28 @@ async def save_docs_to_vector_db(
             elif add is False:
                 log.info('collection %s already exists, overwrite is False and add is False', collection_name)
                 return True
+
+        # Idempotent re-ingestion for persistent job retries / lease recovery:
+        # before appending this file's chunks to a shared collection, remove
+        # the chunks it already owns. Combined with deterministic chunk ids
+        # this guarantees a re-run never produces duplicate fragments.
+        if add and chunk_file_id:
+            try:
+                await ASYNC_VECTOR_DB_CLIENT.delete(
+                    collection_name=collection_name,
+                    filter={'file_id': chunk_file_id},
+                )
+                log.info(
+                    'replaced prior chunks for file %s in collection %s',
+                    chunk_file_id,
+                    collection_name,
+                )
+            except Exception:
+                log.exception(
+                    'failed to clear prior chunks for file %s in collection %s',
+                    chunk_file_id,
+                    collection_name,
+                )
 
         log.info('generating embeddings for %s', collection_name)
         embedding_function = get_embedding_function(
@@ -1610,7 +1649,11 @@ async def save_docs_to_vector_db(
 
                 items = [
                     {
-                        'id': str(uuid.uuid4()),
+                        'id': (
+                            _stable_chunk_id(chunk_file_id, start + idx, text)
+                            if chunk_file_id
+                            else str(uuid.uuid4())
+                        ),
                         'text': text,
                         'vector': embeddings[idx],
                         'metadata': metadatas[start + idx],

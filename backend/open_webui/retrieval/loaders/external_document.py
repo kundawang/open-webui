@@ -22,6 +22,7 @@ class ExternalDocumentLoader(BaseLoader):
         user_groups=None,
         headers=None,
         metadata=None,
+        timeout: float | tuple[float, float] | None = None,
         **kwargs,
     ) -> None:
         self.url = url
@@ -34,6 +35,11 @@ class ExternalDocumentLoader(BaseLoader):
         self.user_groups = user_groups
         self.headers = headers
         self.metadata = metadata
+
+        # Bound the call to a slow external parser. None keeps requests'
+        # default (no timeout); a positive number is the per-request timeout
+        # in seconds (connect+read share it when passed as a scalar).
+        self.timeout = timeout
 
     def load(self) -> List[Document]:
         with open(self.file_path, 'rb') as f:
@@ -61,7 +67,10 @@ class ExternalDocumentLoader(BaseLoader):
             url = url[:-1]
 
         try:
-            response = requests.put(f'{url}/process', data=data, headers=headers)
+            response = requests.put(f'{url}/process', data=data, headers=headers, timeout=self.timeout)
+        except requests.exceptions.Timeout as e:
+            log.error(f'External document loader timed out after {self.timeout}: {e}')
+            raise Exception(f'External document parser timed out after {self.timeout}s') from e
         except Exception as e:
             log.error(f'Error connecting to endpoint: {e}')
             raise Exception(f'Error connecting to endpoint: {e}')

@@ -37,6 +37,20 @@ from open_webui.utils.json_codec import JSONCodec
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
 
+
+def _coerce_timeout(value) -> float | None:
+    """Normalize a config/env timeout to a positive seconds float, or None
+    (no timeout). Accepts ints, floats and numeric strings; ``0``/empty means
+    disabled so callers retain requests' indefinite wait behavior."""
+    if value is None or value == '':
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        log.warning('Invalid external document loader timeout %r; ignoring', value)
+        return None
+    return seconds if seconds > 0 else None
+
 known_source_ext = [
     'go',
     'py',
@@ -575,8 +589,10 @@ class Loader:
         if (
             self.engine == 'external'
             and self.config['rag.external_document_loader_url']
-            and self.config['rag.external_document_loader_api_key']
         ):
+            external_timeout = _coerce_timeout(
+                self.config.get('rag.external_document_loader_timeout')
+            )
             loader = ExternalDocumentLoader(
                 file_path=file_path,
                 url=self.config['rag.external_document_loader_url'],
@@ -585,6 +601,7 @@ class Loader:
                 user=self.user,
                 user_groups=self.user_groups,
                 headers=self.config['rag.external_document_loader_headers'],
+                timeout=external_timeout,
                 metadata={
                     **self.metadata,
                     'file_name': filename,
