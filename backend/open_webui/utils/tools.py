@@ -69,6 +69,7 @@ from open_webui.tools.builtin import (
     grep_knowledge_files,
     kb_exec,
     list_automations,
+    list_chat_branches,
     list_chat_files,
     list_knowledge,
     list_knowledge_bases,
@@ -831,9 +832,9 @@ async def get_builtin_tools(
                 ]
             )
 
-    # Chats tools - search chat history
+    # Chats tools - search chat history and inspect message branches
     if is_builtin_tool_enabled('chats'):
-        builtin_functions.extend([search_chats, view_chat])
+        builtin_functions.extend([search_chats, view_chat, list_chat_branches])
 
     # Users tools - search the user directory (e.g. to resolve @mentions)
     if is_builtin_tool_enabled('users'):

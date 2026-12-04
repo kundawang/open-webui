@@ -73,6 +73,17 @@ from open_webui.tools.visualizations import render_visualization  # noqa: F401 â
 from open_webui.tools.knowledge_fs import kb_exec  # noqa: F401 â€” re-exported
 from open_webui.utils.access_control.files import has_access_to_note_files
 from open_webui.utils.access_control.notes import has_note_access
+from open_webui.utils.chat_branches import (
+    BRANCH_NOT_FOUND_CODE,
+    DEFAULT_BRANCH_COUNT,
+    bound_branch_messages,
+    build_branch_graph,
+    build_branch_inventory,
+    normalize_branch_count,
+    project_branch_message,
+    resolve_branch_path,
+    summarize_branch,
+)
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.notifications import notify_target
@@ -1822,17 +1833,125 @@ async def search_chats(
         return JSONCodec.dumps({'error': str(e)})
 
 
+async def _view_chat_branch_inventory(chat: object, *, query: Optional[str], count: int) -> str:
+    """Build the bounded branch inventory payload for one authorized chat."""
+    history = chat.chat.get('history', {}) if isinstance(getattr(chat, 'chat', None), dict) else {}
+    inventory = build_branch_inventory(history, query=query, count=count)
+    payload = {
+        'id': chat.id,
+        'title': chat.title,
+        'updated_at': chat.updated_at,
+        'created_at': chat.created_at,
+        **inventory,
+    }
+    if isinstance(query, str) and query.strip():
+        payload['query'] = query.strip()
+    return JSONCodec.dumps(payload, ensure_ascii=False)
+
+
+async def _view_chat_branch_path(
+    chat: object, *, selector: str, selector_kind: Literal['branch_id', 'message_id']
+) -> str:
+    """Read one explicit branch/message path with stable identities and bounds."""
+    history = chat.chat.get('history', {}) if isinstance(getattr(chat, 'chat', None), dict) else {}
+    graph = build_branch_graph(history)
+
+    path_ids = resolve_branch_path(graph, selector, branch_identity=(selector_kind == 'branch_id'))
+    if path_ids is None:
+        return JSONCodec.dumps(
+            {
+                'error': f'Branch or message "{selector}" not found in this chat history',
+                'code': BRANCH_NOT_FOUND_CODE,
+                'chat_id': chat.id,
+            },
+            ensure_ascii=False,
+        )
+
+    branch_id = path_ids[-1]
+    summary = summarize_branch(graph, path_ids)
+    messages = [project_branch_message(graph.messages[message_id], branch_id) for message_id in path_ids]
+
+    max_chars = await Config.get('chats.view_max_chars')
+    try:
+        max_chars_value = int(max_chars) if max_chars else None
+    except (TypeError, ValueError):
+        max_chars_value = None
+    messages, truncation = bound_branch_messages(messages, max_chars=max_chars_value)
+
+    return JSONCodec.dumps(
+        {
+            'id': chat.id,
+            'title': chat.title,
+            'updated_at': chat.updated_at,
+            'created_at': chat.created_at,
+            'mode': 'branch',
+            'branch': {
+                'branch_id': branch_id,
+                'branch_point_id': summary['branch_point_id'],
+                'head_message_id': summary['head_message_id'],
+                'selector': selector,
+                'selector_kind': selector_kind,
+                'is_current': summary['is_current'],
+                'model': summary['model'],
+            },
+            'messages': messages,
+            'message_count': len(messages),
+            **truncation,
+        },
+        ensure_ascii=False,
+    )
+
+
 async def view_chat(
-    chat_id: str,
+    chat_id: Optional[str] = None,
+    branch_id: Optional[str] = None,
+    message_id: Optional[str] = None,
+    include_branches: bool = False,
+    query: Optional[str] = None,
+    count: int = DEFAULT_BRANCH_COUNT,
+    limit: Optional[int] = None,
     __request__: Request = None,
     __user__: dict = None,
+    __chat_id__: str = None,
 ) -> str:
     """
-    Get the full conversation history of a chat by its ID after a relevant
-    previous chat has been identified.
+    Read a chat conversation by ID after a relevant chat has been identified, or
+    inspect the current chat's message branches.
 
-    :param chat_id: The ID of the chat to retrieve
-    :return: JSON with the chat's id, title, and messages
+    By default only the ACTIVE branch is returned: the parent chain starting at
+    history.currentId (the same messages the model already has in context).
+    Branch retrieval is explicit and opt-in so sibling branches created by
+    editing an old question, regenerating an answer or running multiple models
+    never mix into the default context:
+
+    * ``include_branches=true`` (optionally with ``query``) returns a bounded
+      inventory of every branch with its stable ``branch_id`` (the head message
+      id), branch point, model and a content preview;
+    * ``branch_id`` reads one branch by the stable id from that inventory (or
+      any message id on the branch); every returned message carries its stable
+      ``id``, ``parent_id`` and ``branch_id``;
+    * ``message_id`` reads the ancestor path ending at one stable message id,
+      which locates a source even after later edits or regenerations.
+
+    Access is scoped to chats owned by (or otherwise readable by) the calling
+    user; branch traversal stays inside the one authorized chat. Missing and
+    forbidden chat ids return the same safe error.
+
+    :param chat_id: The ID of the chat to retrieve. Omit it to read the current
+        chat (the runtime injects ``__chat_id__``).
+    :param branch_id: Stable branch identity from the branch inventory (the
+        branch head message id), or any message id belonging to that branch.
+    :param message_id: Stable message id; return the chronological ancestor
+        conversation ending at this message.
+    :param include_branches: Set true to return the bounded branch inventory
+        instead of one conversation path.
+    :param query: Optional case-insensitive text filter for the branch
+        inventory; only branches whose messages mention it are returned.
+    :param count: Maximum number of branches in the inventory (default: 10,
+        hard maximum: 50).
+    :param limit: Alias for ``count`` for callers that prefer the name limit.
+    :return: JSON with the chat's id, title and messages; branch modes add
+        stable message/branch identities and bounded-result metadata.
     """
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
@@ -1843,12 +1962,34 @@ async def view_chat(
     try:
         user_id = __user__.get('id')
 
-        chat = await Chats.get_chat_by_id_and_user_id(chat_id, user_id)
+        target_chat_id = chat_id if isinstance(chat_id, str) and chat_id.strip() else __chat_id__
+        if not isinstance(target_chat_id, str) or not target_chat_id:
+            return JSONCodec.dumps({'error': 'chat_id is required; omit chat_id to read the current chat'})
+
+        chat = await Chats.get_chat_by_id_and_user_id(target_chat_id, user_id)
 
         if not chat:
             return JSONCodec.dumps({'error': 'Chat not found or access denied'})
 
-        # Extract messages from history
+        branch_selector = branch_id if isinstance(branch_id, str) and branch_id.strip() else None
+        message_selector = message_id if isinstance(message_id, str) and message_id.strip() else None
+        # The literal "current" asks for the ordinary active-branch read.
+        if branch_selector in {'current', 'current_branch', 'active'}:
+            branch_selector = None
+
+        branch_count = normalize_branch_count(limit if limit is not None else count)
+
+        if branch_selector is not None:
+            return await _view_chat_branch_path(chat, selector=branch_selector, selector_kind='branch_id')
+
+        if message_selector is not None:
+            return await _view_chat_branch_path(chat, selector=message_selector, selector_kind='message_id')
+
+        if include_branches or (isinstance(query, str) and query.strip()):
+            return await _view_chat_branch_inventory(chat, query=query, count=branch_count)
+
+        # Default path: follow parent links from currentId and project only
+        # role/content, preserving the historical response contract exactly.
         messages = []
         history = chat.chat.get('history', {})
         msg_dict = history.get('messages', {})
@@ -1903,6 +2044,54 @@ async def view_chat(
         )
     except Exception as e:
         log.exception(f'view_chat error: {e}')
+        return JSONCodec.dumps({'error': str(e)})
+
+
+async def list_chat_branches(
+    chat_id: Optional[str] = None,
+    query: Optional[str] = None,
+    count: int = DEFAULT_BRANCH_COUNT,
+    __request__: Request = None,
+    __user__: dict = None,
+    __chat_id__: str = None,
+) -> str:
+    """
+    List the explicit branches of a chat's message tree so a conclusion on a
+    sibling branch (from an edited question, regeneration or a different model)
+    can be found and then read with ``view_chat(branch_id=...)``.
+
+    Each branch record carries a stable ``branch_id`` (its head message id), the
+    branch point, the current-branch flag, model, counts and a bounded preview.
+    Results are bounded by ``count`` (default 10, maximum 50) and stay within the
+    one chat the calling user may read; other chats and private chats of other
+    users are never included.
+
+    :param chat_id: The ID of the chat to inspect. Omit it to inspect the
+        current chat (the runtime injects ``__chat_id__``).
+    :param query: Optional case-insensitive text filter; only branches containing
+        the query in any message are returned.
+    :param count: Maximum number of branches to return (default: 10, max: 50).
+    :return: JSON inventory with ``branches`` and bounded-result metadata.
+    """
+    if __request__ is None:
+        return JSONCodec.dumps({'error': 'Request context not available'})
+
+    if not __user__:
+        return JSONCodec.dumps({'error': 'User context not available'})
+
+    try:
+        user_id = __user__.get('id')
+        target_chat_id = chat_id if isinstance(chat_id, str) and chat_id.strip() else __chat_id__
+        if not isinstance(target_chat_id, str) or not target_chat_id:
+            return JSONCodec.dumps({'error': 'chat_id is required; omit chat_id to list the current chat branches'})
+
+        chat = await Chats.get_chat_by_id_and_user_id(target_chat_id, user_id)
+        if not chat:
+            return JSONCodec.dumps({'error': 'Chat not found or access denied'})
+
+        return await _view_chat_branch_inventory(chat, query=query, count=normalize_branch_count(count))
+    except Exception as e:
+        log.exception(f'list_chat_branches error: {e}')
         return JSONCodec.dumps({'error': str(e)})
 
 

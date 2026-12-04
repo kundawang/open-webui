@@ -1,0 +1,29 @@
+"""Pytest setup for the branch-aware ``view_chat`` suite (uid507).
+
+The backend package is imported straight from the source tree (``backend/``),
+and the environment variables ``open_webui`` reads at import time are set
+before any ``open_webui`` module is imported. The suite uses a fresh local
+SQLite file and the real model/tool layers (no HTTP server).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
+_TEST_DATA_DIR = Path(tempfile.mkdtemp(prefix='owui-view-chat-branches-uid507-'))
+os.environ.setdefault('WEBUI_SECRET_KEY', 'test-secret-key-view-chat-branches-uid507')
+os.environ.setdefault('ENABLE_DB_MIGRATIONS', 'false')
+os.environ.setdefault('DATA_DIR', str(_TEST_DATA_DIR / 'data'))
+os.environ.setdefault('DATABASE_URL', f'sqlite:///{_TEST_DATA_DIR / "view_chat_branches.db"}')
+
+# The host shell exports an HTTP proxy whose NO_PROXY wildcard some stacks miss.
+os.environ['NO_PROXY'] = '127.0.0.1,localhost,::1'
+os.environ['no_proxy'] = '127.0.0.1,localhost,::1'
+Path(os.environ['DATA_DIR']).mkdir(parents=True, exist_ok=True)
