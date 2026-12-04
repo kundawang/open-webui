@@ -16,9 +16,16 @@ from open_webui.config import (
     PGVECTOR_POOL_RECYCLE,
     PGVECTOR_POOL_SIZE,
     PGVECTOR_POOL_TIMEOUT,
+    PGVECTOR_TEXT_SEARCH_CONFIG,
     PGVECTOR_USE_HALFVEC,
 )
 from open_webui.internal.db import ScopedSession, enable_iam_token_auth
+from open_webui.retrieval.vector.fts_config import (
+    extract_ts_config_from_indexdef,
+    normalize_text_search_config,
+    quote_text_search_config,
+    validate_text_search_config_available,
+)
 from open_webui.retrieval.vector.main import (
     GetResult,
     SearchResult,
@@ -57,6 +64,12 @@ USE_HALFVEC = PGVECTOR_USE_HALFVEC
 
 VECTOR_TYPE_FACTORY = HALFVEC if USE_HALFVEC else Vector
 VECTOR_OPCLASS = 'halfvec_cosine_ops' if USE_HALFVEC else 'vector_cosine_ops'
+
+#: Canonical name of the GIN expression index backing the keyword (FTS) branch.
+#: The expression embeds the configured text search configuration; switching the
+#: configuration rebuilds this index under the same name.
+TEXT_SEARCH_INDEX_NAME = 'idx_document_chunk_text_search'
+
 Base = declarative_base()
 
 log = logging.getLogger(__name__)
@@ -274,18 +287,96 @@ class PgvectorClient(VectorDBBase):
         mode = 'relaxed_order' if index_method == 'ivfflat' else PGVECTOR_ITERATIVE_SCAN
         return f'SET LOCAL {index_method}.iterative_scan = {mode}'
 
+    def _configured_text_search_config(self) -> str:
+        """Return the active, shape-validated text search configuration name.
+
+        The configuration resolved during client initialisation is cached on
+        the instance so index creation and every keyword query in the process
+        use exactly the same configuration.
+        """
+        cached = getattr(self, '_text_search_config', None)
+        return normalize_text_search_config(cached or PGVECTOR_TEXT_SEARCH_CONFIG)
+
     def _ensure_text_search_index(self) -> None:
         if PGVECTOR_PGCRYPTO:
+            # Encrypted text is stored as bytea and cannot be full-text indexed;
+            # the hybrid keyword branch is disabled for pgcrypto deployments.
             return
 
-        self.session.execute(
+        # Authoritative validation against the text search configurations
+        # installed in this database. An illegal/unavailable value raises
+        # InvalidTextSearchConfig (a ValueError), aborting initialisation before
+        # any index is created or modified.
+        config_name = validate_text_search_config_available(self.session, PGVECTOR_TEXT_SEARCH_CONFIG)
+        self._text_search_config = config_name
+        config_literal = quote_text_search_config(config_name)
+
+        existing_index_def = self.session.execute(
             text("""
-                CREATE INDEX IF NOT EXISTS idx_document_chunk_text_search
-                ON document_chunk
-                USING GIN (to_tsvector('simple', coalesce(text, '')));
-                """)
+                SELECT indexdef
+                FROM pg_indexes
+                WHERE schemaname = current_schema()
+                  AND tablename = 'document_chunk'
+                  AND indexname = :index_name
+                """),
+            {'index_name': TEXT_SEARCH_INDEX_NAME},
+        ).scalar()
+
+        existing_config = extract_ts_config_from_indexdef(existing_index_def)
+        if existing_index_def and existing_config == config_name:
+            # The index was already built with the required configuration; the
+            # IF NOT EXISTS DDL below is a no-op for the matching definition.
+            self.session.execute(
+                text(
+                    f'CREATE INDEX IF NOT EXISTS {TEXT_SEARCH_INDEX_NAME} '
+                    f'ON document_chunk USING GIN '
+                    f"(to_tsvector({config_literal}, coalesce(text, '')));"
+                )
+            )
+            log.info(
+                "Ensured text search index '%s' with text search configuration '%s'.",
+                TEXT_SEARCH_INDEX_NAME,
+                config_name,
+            )
+            return
+
+        if existing_index_def:
+            # Configuration switch (or an index built by an older release with
+            # the hard-coded 'simple' configuration). Rebuild safely: the DROP
+            # and CREATE execute inside the initialisation transaction and are
+            # committed together with the rest of startup. PostgreSQL DDL is
+            # transactional, so a failure rolls the DROP back and leaves the
+            # previous index usable. The target configuration was already
+            # verified against pg_ts_config, so the CREATE cannot fail on an
+            # unknown tsconfig.
+            log.warning(
+                "Text search index '%s' was built with configuration '%s' but "
+                "PGVECTOR_TEXT_SEARCH_CONFIG requires '%s'; rebuilding the GIN "
+                'index with the new configuration.',
+                TEXT_SEARCH_INDEX_NAME,
+                existing_config or 'unknown',
+                config_name,
+            )
+        else:
+            log.info(
+                "Creating text search index '%s' with text search configuration '%s'.",
+                TEXT_SEARCH_INDEX_NAME,
+                config_name,
+            )
+
+        self.session.execute(text(f'DROP INDEX IF EXISTS {TEXT_SEARCH_INDEX_NAME};'))
+        self.session.execute(
+            text(
+                f'CREATE INDEX {TEXT_SEARCH_INDEX_NAME} '
+                f'ON document_chunk USING GIN '
+                f"(to_tsvector({config_literal}, coalesce(text, '')));"
+            )
         )
-        log.info("Ensured text search index 'idx_document_chunk_text_search'.")
+        log.info(
+            "Ensured text search index '%s' using text search configuration '%s'.",
+            TEXT_SEARCH_INDEX_NAME,
+            config_name,
+        )
 
     def check_vector_length(self) -> None:
         """
@@ -601,22 +692,26 @@ class PgvectorClient(VectorDBBase):
 
             fts_results = []
             if bm25_weight > 0 and query and query.strip():
+                # Use the same validated text search configuration that built
+                # the GIN expression index above. The literal is produced by
+                # quote_text_search_config after identifier validation.
+                fts_config_literal = quote_text_search_config(self._configured_text_search_config())
                 fts_rows = self.session.execute(
-                    text("""
+                    text(f"""
                         WITH fts_query AS (
-                            SELECT plainto_tsquery('simple', :query) AS query
+                            SELECT plainto_tsquery({fts_config_literal}, :query) AS query
                         )
                         SELECT
                             document_chunk.id AS id,
                             document_chunk.text AS text,
                             document_chunk.vmetadata AS vmetadata,
                             ts_rank_cd(
-                                to_tsvector('simple', coalesce(document_chunk.text, '')),
+                                to_tsvector({fts_config_literal}, coalesce(document_chunk.text, '')),
                                 fts_query.query
                             ) AS rank
                         FROM document_chunk, fts_query
                         WHERE document_chunk.collection_name = :collection_name
-                          AND to_tsvector('simple', coalesce(document_chunk.text, '')) @@ fts_query.query
+                          AND to_tsvector({fts_config_literal}, coalesce(document_chunk.text, '')) @@ fts_query.query
                         ORDER BY rank DESC
                         LIMIT :limit
                     """),
