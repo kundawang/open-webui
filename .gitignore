@@ -67,6 +67,9 @@ coverage.xml
 .pytest_cache/
 cover/
 
+# Fake Brave service request log produced by backend/tests
+backend/tests/brave_fake_requests.json
+
 # Translations
 *.mo
 *.pot

@@ -1228,6 +1228,27 @@ BRAVE_SEARCH_API_KEY = os.getenv('BRAVE_SEARCH_API_KEY', '')
 
 BRAVE_SEARCH_CONTEXT_TOKENS = int(os.getenv('BRAVE_SEARCH_CONTEXT_TOKENS', '8192'))
 
+# Optional Brave LLM Context parameters; unset means the API's own defaults apply
+# and the request keeps its original q/count/maximum_number_of_tokens shape.
+BRAVE_SEARCH_COUNTRY = os.getenv('BRAVE_SEARCH_COUNTRY', '').strip() or None
+
+BRAVE_SEARCH_LANGUAGE = os.getenv('BRAVE_SEARCH_LANGUAGE', '').strip() or None
+
+BRAVE_SEARCH_FRESHNESS = os.getenv('BRAVE_SEARCH_FRESHNESS', '').strip() or None
+
+
+def _brave_optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name)
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f'{name} must be an integer, got {raw!r}.')
+
+
+BRAVE_SEARCH_TOKENS_PER_URL = _brave_optional_int_env('BRAVE_SEARCH_TOKENS_PER_URL')
+
 KAGI_SEARCH_API_KEY = os.getenv('KAGI_SEARCH_API_KEY', '')
 
 MOJEEK_SEARCH_API_KEY = os.getenv('MOJEEK_SEARCH_API_KEY', '')
@@ -3116,6 +3137,10 @@ DEFAULT_CONFIG = {
     'web.search.google_pse_engine_id': GOOGLE_PSE_ENGINE_ID,
     'web.search.brave_search_api_key': BRAVE_SEARCH_API_KEY,
     'web.search.brave_search_context_tokens': BRAVE_SEARCH_CONTEXT_TOKENS,
+    'web.search.brave_search_country': BRAVE_SEARCH_COUNTRY,
+    'web.search.brave_search_language': BRAVE_SEARCH_LANGUAGE,
+    'web.search.brave_search_freshness': BRAVE_SEARCH_FRESHNESS,
+    'web.search.brave_search_tokens_per_url': BRAVE_SEARCH_TOKENS_PER_URL,
     'web.search.kagi_search_api_key': KAGI_SEARCH_API_KEY,
     'web.search.mojeek_search_api_key': MOJEEK_SEARCH_API_KEY,
     'web.search.bocha_search_api_key': BOCHA_SEARCH_API_KEY,

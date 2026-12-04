@@ -89,7 +89,10 @@ from open_webui.retrieval.web.azure import search_azure
 from open_webui.retrieval.web.bing import search_bing
 from open_webui.retrieval.web.bocha import search_bocha
 from open_webui.retrieval.web.brave import search_brave
-from open_webui.retrieval.web.brave_llm_context import search_brave_llm_context
+from open_webui.retrieval.web.brave_llm_context import (
+    search_brave_llm_context,
+    validate_brave_llm_context_options,
+)
 from open_webui.retrieval.web.duckduckgo import search_duckduckgo
 from open_webui.retrieval.web.exa import search_exa
 from open_webui.retrieval.web.external import search_external
@@ -249,6 +252,10 @@ RETRIEVAL_CONFIG_KEYS = {
     'BOCHA_SEARCH_API_KEY': 'web.search.bocha_search_api_key',
     'BRAVE_SEARCH_API_KEY': 'web.search.brave_search_api_key',
     'BRAVE_SEARCH_CONTEXT_TOKENS': 'web.search.brave_search_context_tokens',
+    'BRAVE_SEARCH_COUNTRY': 'web.search.brave_search_country',
+    'BRAVE_SEARCH_LANGUAGE': 'web.search.brave_search_language',
+    'BRAVE_SEARCH_FRESHNESS': 'web.search.brave_search_freshness',
+    'BRAVE_SEARCH_TOKENS_PER_URL': 'web.search.brave_search_tokens_per_url',
     'BYPASS_EMBEDDING_AND_RETRIEVAL': 'rag.bypass_embedding_and_retrieval',
     'BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL': 'web.search.bypass_embedding_and_retrieval',
     'BYPASS_WEB_SEARCH_WEB_LOADER': 'web.search.bypass_web_loader',
@@ -717,6 +724,10 @@ async def get_rag_config(request: Request, user=Depends(get_admin_user)):
             'GOOGLE_PSE_ENGINE_ID': config['web.search.google_pse_engine_id'],
             'BRAVE_SEARCH_API_KEY': config['web.search.brave_search_api_key'],
             'BRAVE_SEARCH_CONTEXT_TOKENS': config['web.search.brave_search_context_tokens'],
+            'BRAVE_SEARCH_COUNTRY': config['web.search.brave_search_country'],
+            'BRAVE_SEARCH_LANGUAGE': config['web.search.brave_search_language'],
+            'BRAVE_SEARCH_FRESHNESS': config['web.search.brave_search_freshness'],
+            'BRAVE_SEARCH_TOKENS_PER_URL': config['web.search.brave_search_tokens_per_url'],
             'KAGI_SEARCH_API_KEY': config['web.search.kagi_search_api_key'],
             'MOJEEK_SEARCH_API_KEY': config['web.search.mojeek_search_api_key'],
             'BOCHA_SEARCH_API_KEY': config['web.search.bocha_search_api_key'],
@@ -801,6 +812,10 @@ class WebConfig(BaseModel):
     GOOGLE_PSE_ENGINE_ID: str | None = None
     BRAVE_SEARCH_API_KEY: str | None = None
     BRAVE_SEARCH_CONTEXT_TOKENS: int | None = None
+    BRAVE_SEARCH_COUNTRY: str | None = None
+    BRAVE_SEARCH_LANGUAGE: str | None = None
+    BRAVE_SEARCH_FRESHNESS: str | None = None
+    BRAVE_SEARCH_TOKENS_PER_URL: int | None = None
     KAGI_SEARCH_API_KEY: str | None = None
     MOJEEK_SEARCH_API_KEY: str | None = None
     BOCHA_SEARCH_API_KEY: str | None = None
@@ -1071,7 +1086,66 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
         config['rag.enable_hybrid_search'] = False
 
     if form_data.web is not None:
-        for field, value in form_data.web.model_dump(exclude_unset=True).items():
+        web_values = form_data.web.model_dump(exclude_unset=True)
+
+        # Empty optional Brave LLM Context fields mean "unset"; blank string
+        # inputs from the admin UI are normalised to None before validating.
+        for optional_field in (
+            'BRAVE_SEARCH_COUNTRY',
+            'BRAVE_SEARCH_LANGUAGE',
+            'BRAVE_SEARCH_FRESHNESS',
+            'BRAVE_SEARCH_TOKENS_PER_URL',
+        ):
+            if optional_field in web_values and web_values[optional_field] == '':
+                web_values[optional_field] = None
+
+        # Validate the Brave LLM Context settings together so the per-source
+        # budget can be checked against the overall token budget. Values not
+        # included in this request fall back to the currently stored config.
+        if form_data.web.WEB_SEARCH_ENGINE == 'brave_llm_context' or any(
+            field in web_values
+            for field in (
+                'BRAVE_SEARCH_CONTEXT_TOKENS',
+                'BRAVE_SEARCH_COUNTRY',
+                'BRAVE_SEARCH_LANGUAGE',
+                'BRAVE_SEARCH_FRESHNESS',
+                'BRAVE_SEARCH_TOKENS_PER_URL',
+            )
+        ):
+            try:
+                validate_brave_llm_context_options(
+                    count=config['web.search.result_count'],
+                    context_tokens=(
+                        web_values['BRAVE_SEARCH_CONTEXT_TOKENS']
+                        if 'BRAVE_SEARCH_CONTEXT_TOKENS' in web_values
+                        and web_values['BRAVE_SEARCH_CONTEXT_TOKENS'] is not None
+                        else config['web.search.brave_search_context_tokens']
+                    ),
+                    country=(
+                        web_values['BRAVE_SEARCH_COUNTRY']
+                        if 'BRAVE_SEARCH_COUNTRY' in web_values
+                        else config['web.search.brave_search_country']
+                    ),
+                    search_lang=(
+                        web_values['BRAVE_SEARCH_LANGUAGE']
+                        if 'BRAVE_SEARCH_LANGUAGE' in web_values
+                        else config['web.search.brave_search_language']
+                    ),
+                    freshness=(
+                        web_values['BRAVE_SEARCH_FRESHNESS']
+                        if 'BRAVE_SEARCH_FRESHNESS' in web_values
+                        else config['web.search.brave_search_freshness']
+                    ),
+                    tokens_per_url=(
+                        web_values['BRAVE_SEARCH_TOKENS_PER_URL']
+                        if 'BRAVE_SEARCH_TOKENS_PER_URL' in web_values
+                        else config['web.search.brave_search_tokens_per_url']
+                    ),
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+        for field, value in web_values.items():
             if field == 'YOUTUBE_LOADER_TRANSLATION':
                 request.app.state.YOUTUBE_LOADER_TRANSLATION = value
             elif field == 'BRAVE_SEARCH_CONTEXT_TOKENS' and value is None:
@@ -1184,6 +1258,10 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
             'GOOGLE_PSE_ENGINE_ID': config['web.search.google_pse_engine_id'],
             'BRAVE_SEARCH_API_KEY': config['web.search.brave_search_api_key'],
             'BRAVE_SEARCH_CONTEXT_TOKENS': config['web.search.brave_search_context_tokens'],
+            'BRAVE_SEARCH_COUNTRY': config['web.search.brave_search_country'],
+            'BRAVE_SEARCH_LANGUAGE': config['web.search.brave_search_language'],
+            'BRAVE_SEARCH_FRESHNESS': config['web.search.brave_search_freshness'],
+            'BRAVE_SEARCH_TOKENS_PER_URL': config['web.search.brave_search_tokens_per_url'],
             'KAGI_SEARCH_API_KEY': config['web.search.kagi_search_api_key'],
             'MOJEEK_SEARCH_API_KEY': config['web.search.mojeek_search_api_key'],
             'BOCHA_SEARCH_API_KEY': config['web.search.bocha_search_api_key'],
@@ -2367,6 +2445,10 @@ async def search_web(
                 config['web.search.result_count'],
                 config['web.search.domain.filter_list'],
                 config['web.search.brave_search_context_tokens'],
+                config['web.search.brave_search_country'],
+                config['web.search.brave_search_language'],
+                config['web.search.brave_search_freshness'],
+                config['web.search.brave_search_tokens_per_url'],
             )
         else:
             raise Exception('No BRAVE_SEARCH_API_KEY found in environment variables')

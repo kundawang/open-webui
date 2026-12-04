@@ -82,6 +82,10 @@
 		GOOGLE_PSE_ENGINE_ID: $i18n.t('settings.admin.web.googlePseEngineId.label'),
 		BRAVE_SEARCH_API_KEY: $i18n.t('settings.admin.web.braveSearchApiKey.label'),
 		BRAVE_SEARCH_CONTEXT_TOKENS: $i18n.t('settings.admin.web.contextTokens.label'),
+		BRAVE_SEARCH_COUNTRY: $i18n.t('settings.admin.web.braveSearchCountry.label'),
+		BRAVE_SEARCH_LANGUAGE: $i18n.t('settings.admin.web.braveSearchLanguage.label'),
+		BRAVE_SEARCH_FRESHNESS: $i18n.t('settings.admin.web.braveSearchFreshness.label'),
+		BRAVE_SEARCH_TOKENS_PER_URL: $i18n.t('settings.admin.web.braveTokensPerUrl.label'),
 		KAGI_SEARCH_API_KEY: $i18n.t('settings.admin.web.kagiSearchApiKey.label'),
 		MOJEEK_SEARCH_API_KEY: $i18n.t('settings.admin.web.mojeekSearchApiKey.label'),
 		BOCHA_SEARCH_API_KEY: $i18n.t('settings.admin.web.bochaSearchApiKey.label'),
@@ -610,6 +614,98 @@
 											step="1024"
 											placeholder={$i18n.t('Max tokens to retrieve (1024-32768, default 8192)')}
 											bind:value={webConfig.BRAVE_SEARCH_CONTEXT_TOKENS}
+											autocomplete="off"
+										/>
+									</div>
+								</div>
+							</div>
+							<div class="mt-1.5">
+								<label
+									for="brave-search-country"
+									class=" self-center text-xs text-base-600 dark:text-base-400 mb-1 block"
+								>
+									{$i18n.t('settings.admin.web.braveSearchCountry.label')}
+								</label>
+
+								<div class="flex w-full">
+									<div class="flex-1">
+										<input
+											id="brave-search-country"
+											class="w-full rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs text-base-700 outline-hidden transition-colors focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:focus:border-blue-500"
+											type="text"
+											maxlength="3"
+											placeholder={$i18n.t('2-letter country code, e.g. BR (default: US, or ALL)')}
+											bind:value={webConfig.BRAVE_SEARCH_COUNTRY}
+											autocomplete="off"
+										/>
+									</div>
+								</div>
+							</div>
+							<div class="mt-1.5">
+								<label
+									for="brave-search-language"
+									class=" self-center text-xs text-base-600 dark:text-base-400 mb-1 block"
+								>
+									{$i18n.t('settings.admin.web.braveSearchLanguage.label')}
+								</label>
+
+								<div class="flex w-full">
+									<div class="flex-1">
+										<input
+											id="brave-search-language"
+											class="w-full rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs text-base-700 outline-hidden transition-colors focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:focus:border-blue-500"
+											type="text"
+											placeholder={$i18n.t('Language code, e.g. pt-BR (default: en)')}
+											bind:value={webConfig.BRAVE_SEARCH_LANGUAGE}
+											autocomplete="off"
+										/>
+									</div>
+								</div>
+							</div>
+							<div class="mt-1.5">
+								<label
+									for="brave-search-freshness"
+									class=" self-center text-xs text-base-600 dark:text-base-400 mb-1 block"
+								>
+									{$i18n.t('settings.admin.web.braveSearchFreshness.label')}
+								</label>
+
+								<div class="flex w-full">
+									<div class="flex-1">
+										<input
+											id="brave-search-freshness"
+											class="w-full rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs text-base-700 outline-hidden transition-colors focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:focus:border-blue-500"
+											type="text"
+											placeholder={$i18n.t(
+												'pd, pw, pm, py, or YYYY-MM-DDtoYYYY-MM-DD (default: no limit)'
+											)}
+											bind:value={webConfig.BRAVE_SEARCH_FRESHNESS}
+											autocomplete="off"
+										/>
+									</div>
+								</div>
+							</div>
+							<div class="mt-1.5">
+								<label
+									for="brave-tokens-per-url"
+									class=" self-center text-xs text-base-600 dark:text-base-400 mb-1 block"
+								>
+									{$i18n.t('settings.admin.web.braveTokensPerUrl.label')}
+								</label>
+
+								<div class="flex w-full">
+									<div class="flex-1">
+										<input
+											id="brave-tokens-per-url"
+											class="w-full rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs text-base-700 outline-hidden transition-colors focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:focus:border-blue-500"
+											type="number"
+											min="512"
+											max="8192"
+											step="128"
+											placeholder={$i18n.t(
+												'Per-source snippet token budget (512-8192, default 4096)'
+											)}
+											bind:value={webConfig.BRAVE_SEARCH_TOKENS_PER_URL}
 											autocomplete="off"
 										/>
 									</div>
