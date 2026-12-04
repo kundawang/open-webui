@@ -442,6 +442,7 @@
 	"Block options": "",
 	"Bold": "",
 	"Boosting or penalizing specific tokens for constrained responses. Bias values will be clamped between -100 and 100 (inclusive). (Default: none)": "",
+	"Both": "Both",
 	"Both files are required for comparison.": "",
 	"Branch": "",
 	"Branch actions": "",

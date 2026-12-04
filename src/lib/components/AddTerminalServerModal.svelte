@@ -227,7 +227,23 @@
 			<select id="terminal-chat-uploads" class="{select} w-full" bind:value={chatUploads}>
 				<option value="default">{$i18n.t('Default')}</option>
 				<option value="filesystem">{$i18n.t('Filesystem')}</option>
+				<option value="both">{$i18n.t('Both')}</option>
 			</select>
+			<p class="mt-1 text-xs text-gray-500">
+				{#if chatUploads === 'filesystem'}
+					{$i18n.t(
+						'Upload the original file directly to the terminal. Open WebUI does not run STT transcription or document extraction, so the model only receives the file path.'
+					)}
+				{:else if chatUploads === 'both'}
+					{$i18n.t(
+						'Process the attachment with Open WebUI (STT transcription and document extraction), then place a controlled copy in this chat’s terminal directory. The model receives both the text and the path.'
+					)}
+				{:else}
+					{$i18n.t(
+						'Process attachments with Open WebUI (STT transcription and document extraction) and inject the extracted text into the chat. No copy is placed in the terminal directory.'
+					)}
+				{/if}
+			</p>
 		</div>
 		<Collapsible
 			title={$i18n.t('Access')}

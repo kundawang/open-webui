@@ -155,7 +155,12 @@ from open_webui.utils.task import (
     rag_template,
     tools_function_calling_generation_template,
 )
-from open_webui.utils.terminals import filter_user_terminal_tools, upload_files_to_terminal
+from open_webui.utils.terminal_chat_copy import append_terminal_copy_paths
+from open_webui.utils.terminals import (
+    filter_user_terminal_tools,
+    sync_both_terminal_chat_copies,
+    upload_files_to_terminal,
+)
 from open_webui.utils.tool_approval import complete_tool_call, pending_tool_calls
 from open_webui.utils.tool_permissions import (
     ToolApprovalRequired,
@@ -2916,6 +2921,17 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         except Exception as e:
             log.exception(e)
 
+    # Explicit "both" terminal upload mode: the attachments above already went
+    # through STT/extraction + RAG (the Default pipeline); now place controlled,
+    # per-chat copies in the selected terminal and collect their paths so the
+    # model receives the text context and the file paths together. Default and
+    # Filesystem connections resolve to an empty list and are unchanged.
+    try:
+        terminal_copy_paths = await sync_both_terminal_chat_copies(request, user, metadata, form_data)
+    except Exception as e:  # noqa: BLE001 - terminal copy is additive; never fail the turn
+        log.exception('Both-mode terminal copy step failed: %s', e)
+        terminal_copy_paths = []
+
     # Compaction summarizes the user's text without injected retrieval context.
     metadata['base_user_prompt'] = get_last_user_message(form_data['messages'])
     metadata['sources'] = sources[:] if sources else []
@@ -2923,6 +2939,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # If context is not empty, insert it into the messages
     if sources and prompt:
         form_data['messages'] = await apply_source_context_to_messages(request, form_data['messages'], sources, prompt)
+
+    if terminal_copy_paths:
+        form_data['messages'] = append_terminal_copy_paths(form_data['messages'], terminal_copy_paths)
+        metadata['terminal_copy_paths'] = terminal_copy_paths
 
     # If there are citations, add them to the data_items
     sources = [

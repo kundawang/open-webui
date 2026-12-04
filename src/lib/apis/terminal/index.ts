@@ -276,7 +276,7 @@ export type TerminalServer = {
 	url: string;
 	name: string;
 	config?: {
-		chat_uploads?: 'default' | 'filesystem';
+		chat_uploads?: 'default' | 'filesystem' | 'both';
 		[key: string]: unknown;
 	};
 };

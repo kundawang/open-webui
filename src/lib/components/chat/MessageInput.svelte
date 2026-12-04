@@ -1063,17 +1063,28 @@
 		}
 	};
 
-	const getFilesystemUploadTerminal = (
+	const getChatUploadTerminal = (
+		mode: 'default' | 'filesystem' | 'both' = 'filesystem',
 		selectedId = $selectedTerminalId,
 		servers: any[] | null = $terminalServers
 	) => {
 		if (!selectedId) return null;
 		return (
 			(servers ?? []).find(
-				(t: any) => t.id && t.id === selectedId && t.config?.chat_uploads === 'filesystem'
+				(t: any) => t.id && t.id === selectedId && t.config?.chat_uploads === mode
 			) ?? null
 		);
 	};
+
+	const getFilesystemUploadTerminal = (
+		selectedId = $selectedTerminalId,
+		servers: any[] | null = $terminalServers
+	) => getChatUploadTerminal('filesystem', selectedId, servers);
+
+	const getBothUploadTerminal = (
+		selectedId = $selectedTerminalId,
+		servers: any[] | null = $terminalServers
+	) => getChatUploadTerminal('both', selectedId, servers);
 
 	const uploadTerminalFile = async (fileItem, sessionId: string | null) => {
 		fileItem.status = 'uploading';
@@ -1229,6 +1240,14 @@
 						uploadedFile?.meta?.collection_name || uploadedFile?.collection_name;
 					fileItem.content_type = uploadedFile.meta?.content_type || uploadedFile.content_type;
 					fileItem.url = `${uploadedFile.id}`;
+
+					// Both mode keeps the Open WebUI upload (so STT/extraction runs) and
+					// the chat completion later places a controlled copy in the terminal.
+					const bothUploadTerminal = getBothUploadTerminal();
+					if (bothUploadTerminal) {
+						fileItem.terminal_id = bothUploadTerminal.id;
+						fileItem.terminal_upload_mode = 'both';
+					}
 
 					files = files;
 				} else {

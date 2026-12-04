@@ -15,6 +15,11 @@ from fastapi import HTTPException
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, AIOHTTP_CLIENT_TIMEOUT_TERMINAL, ENABLE_TOOL_SERVERS
 from open_webui.utils.headers import bearer_auth_header
 from open_webui.utils.chat_id import is_saved_chat_id
+from open_webui.utils.terminal_chat_copy import (
+    BOTH_CHAT_UPLOAD_MODE,
+    TerminalCopySource,
+    copy_chat_attachments,
+)
 from open_webui.utils.skill_files import (
     SKILL_CONTENT_MAX_CHARS,
     bounded_skill_manifest,
@@ -23,7 +28,7 @@ from open_webui.utils.skill_files import (
     skill_overview,
 )
 
-TERMINAL_CHAT_UPLOAD_MODES = {'default', 'filesystem'}
+TERMINAL_CHAT_UPLOAD_MODES = {'default', 'filesystem', 'both'}
 MAX_AGENTS_MD_BYTES = 32 * 1024
 
 log = logging.getLogger(__name__)
@@ -597,6 +602,168 @@ async def upload_files_to_terminal(request, user, files: list[dict], metadata: d
         log.warning('File terminal unavailable (%s)', type(error).__name__)
         for entry in files:
             entry['terminal_error'] = 'File saved in Open WebUI, but the selected terminal is unavailable.'
+
+
+async def sync_both_terminal_chat_copies(
+    request,
+    user,
+    metadata: dict,
+    form_data: dict | None = None,
+) -> list[str]:
+    """Implement the explicit ``both`` chat-upload mode for the main chat path.
+
+    The attachment has already passed through Open WebUI's normal upload
+    pipeline (STT transcription / document extraction and RAG indexing) before
+    this is called. Here the same stored bytes are copied into a controlled,
+    per-chat directory of the selected terminal and the resulting paths are
+    returned so the caller can put them in the model's user message.
+
+    Default and Filesystem connections return ``[]`` and leave the existing
+    behavior untouched. Every copy is scoped by the authorized terminal
+    connection and the saved chat id; partial uploads are cleaned up by
+    :mod:`open_webui.utils.terminal_chat_copy`. Per-file failures are recorded on
+    the matching entry as ``terminal_error`` and never abort the chat.
+    """
+    metadata = metadata or {}
+    form_data = form_data or {}
+    terminal_id = metadata.get('terminal_id')
+    chat_id = metadata.get('chat_id') or ''
+    if not ENABLE_TOOL_SERVERS or not terminal_id or not is_saved_chat_id(chat_id):
+        return []
+
+    try:
+        resolved = await resolve_terminal_connection(request, user, metadata)
+    except Exception as error:  # noqa: BLE001 - the text pipeline must survive a terminal issue
+        log.warning('Both-mode terminal resolution failed (%s)', type(error).__name__)
+        return []
+    if not resolved:
+        return []
+    connection, headers, cookies = resolved
+    if terminal_chat_uploads(connection) != BOTH_CHAT_UPLOAD_MODE:
+        return []
+
+    user_id = user.id if hasattr(user, 'id') else user['id']
+
+    # The turn's Open WebUI file entries may arrive in the top-level payload,
+    # in metadata, or embedded in the persisted user message; deduplicate by
+    # file id. Native filesystem attachments already carry a terminal path and
+    # are collected separately below.
+    entries: list[dict] = []
+    seen_entry_ids: set[str] = set()
+    candidate_lists = (
+        form_data.get('files') or [],
+        metadata.get('files') or [],
+        (metadata.get('user_message') or {}).get('files') or [],
+    )
+    for candidate in candidate_lists:
+        if not isinstance(candidate, list):
+            continue
+        for entry in candidate:
+            if not isinstance(entry, dict):
+                continue
+            entry_id = entry.get('id')
+            if not entry_id or entry.get('type') == 'filesystem' or entry_id in seen_entry_ids:
+                continue
+            seen_entry_ids.add(entry_id)
+            entries.append(entry)
+
+    if not entries:
+        return []
+
+    from open_webui.models.files import Files
+    from open_webui.storage.provider import Storage
+    from open_webui.utils.tether import get_terminal_client
+
+    sources: list[TerminalCopySource] = []
+    source_entries: dict[str, dict] = {}
+    for entry in entries:
+        entry_id = str(entry['id'])
+        try:
+            source_file = await Files.get_file_by_id(entry_id)
+            if not source_file or source_file.user_id != user_id or not source_file.path:
+                entry['terminal_error'] = 'File saved in Open WebUI is unavailable for the terminal copy.'
+                continue
+            local_path = await asyncio.to_thread(Storage.get_file, source_file.path)
+            meta = source_file.meta if isinstance(source_file.meta, dict) else {}
+            name = entry.get('name') or meta.get('name') or source_file.filename or entry_id
+            content_type = entry.get('content_type') or meta.get('content_type') or 'application/octet-stream'
+            try:
+                size = int(meta['size']) if meta.get('size') is not None else None
+            except (TypeError, ValueError):
+                size = None
+            sources.append(
+                TerminalCopySource(
+                    file_id=entry_id,
+                    name=str(name),
+                    local_path=str(local_path),
+                    content_type=str(content_type),
+                    size=size,
+                )
+            )
+            source_entries[entry_id] = entry
+        except Exception as error:  # noqa: BLE001 - one unreadable source must not fail the turn
+            log.warning('Both-mode terminal copy source unavailable for %s: %s', entry_id, type(error).__name__)
+            entry['terminal_error'] = 'File saved in Open WebUI could not be read for the terminal copy.'
+
+    paths: list[str] = []
+    if sources:
+        base_url = get_terminal_server_url(connection)
+        instance_user_id = connection.get('instance_user_id') or user_id
+        timeout = aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_TERMINAL)
+        # aiohttp/FormData sets the multipart boundary itself; a stale JSON
+        # content-type in the resolved headers would break the upload.
+        copy_headers = {key: value for key, value in headers.items() if key.lower() != 'content-type'}
+        try:
+            async with get_terminal_client(
+                base_url,
+                instance_user_id,
+                service=connection.get('service', 'open_terminal'),
+                timeout=timeout,
+                trust_env=True,
+            ) as session:
+                results = await copy_chat_attachments(
+                    session,
+                    base_url=base_url,
+                    headers=copy_headers,
+                    cookies=cookies or None,
+                    chat_id=chat_id,
+                    sources=sources,
+                )
+        except Exception as error:  # noqa: BLE001 - terminal unreachable; text context still stands
+            log.warning('Both-mode terminal copy unavailable (%s)', type(error).__name__)
+            for source in sources:
+                source_entries[source.file_id]['terminal_error'] = (
+                    'File saved in Open WebUI, but the selected terminal is unavailable.'
+                )
+            results = []
+
+        for result in results:
+            entry = source_entries.get(result.file_id)
+            if entry is None:
+                continue
+            if result.error:
+                entry['terminal_error'] = f'Controlled copy to the terminal failed: {result.error}'
+                continue
+            entry['terminal_path'] = result.path
+            entry['terminal_copy'] = True
+            paths.append(result.path)
+
+    # Attachments added through the Files pane (or uploaded directly in
+    # Filesystem mode) already live in this chat's terminal; surface their
+    # trusted paths alongside the controlled copies.
+    user_message_files = (metadata.get('user_message') or {}).get('files') or []
+    for entry in user_message_files:
+        if (
+            isinstance(entry, dict)
+            and entry.get('type') == 'filesystem'
+            and isinstance(entry.get('path'), str)
+            and entry['path']
+            and (not entry.get('terminal_id') or entry.get('terminal_id') == terminal_id)
+            and entry['path'] not in paths
+        ):
+            paths.append(entry['path'])
+
+    return paths
 
 
 async def get_terminal_file(request, user, metadata: dict, path: str, *, max_bytes: int) -> bytes:
