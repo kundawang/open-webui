@@ -144,7 +144,8 @@
 		generateMoACompletion,
 		stopTask,
 		stopTasksByChatId,
-		getTaskIdsByChatId
+		getTaskIdsByChatId,
+		CANCEL_REASON
 	} from '$lib/apis';
 	import { getTools } from '$lib/apis/tools';
 	import { getSkills } from '$lib/apis/skills';
@@ -3677,7 +3678,8 @@
 	const sendQueuedMessageNow = async (id) => {
 		if (history.messages[id]?.meta?.status === 'pending') {
 			// Stopping the reply answers its queued messages right away.
-			await stopResponse(false);
+			// This is a Send-now intent: the Pipe should preserve progress.
+			await stopResponse(false, undefined, CANCEL_REASON.SEND_NOW);
 			return;
 		}
 		if (processingQueueChats.has($chatId)) return;
@@ -3695,7 +3697,9 @@
 				...q,
 				[targetChatId]: queue.filter((m) => m.id !== id)
 			}));
-			await stopResponse(false);
+			// Send now jumps the queue: tell the Pipe to checkpoint rather
+			// than treat the cancellation as a user Stop.
+			await stopResponse(false, undefined, CANCEL_REASON.SEND_NOW);
 			await tick();
 			await submitPrompt(item.prompt, item.files);
 		} catch (error) {
@@ -4728,8 +4732,9 @@
 				files = [];
 				return { status: 'rejected' };
 			} else {
-				// Interrupt: stop current generation and proceed
-				await stopResponse();
+				// Interrupt: stop current generation and proceed with the new
+				// question. Like Send now, the Pipe should save its progress.
+				await stopResponse(true, undefined, CANCEL_REASON.SEND_NOW);
 				await tick();
 			}
 		}
@@ -5332,7 +5337,11 @@
 		if (!responseFailed) toast.error(errorMessage);
 	};
 
-	const stopResponse = async (processQueue = true, messageId = history.currentId) => {
+	const stopResponse = async (
+		processQueue = true,
+		messageId = history.currentId,
+		reason: string = CANCEL_REASON.STOP
+	) => {
 		const responseMessage = messageId ? history.messages[messageId] : null;
 		if (responseMessage && (responseMessage.user_id ?? chat?.user_id ?? $user?.id) !== $user?.id)
 			return;
@@ -5346,13 +5355,13 @@
 
 		if (hasTaskIds || hasPendingAssistantResponse) {
 			if ($chatId) {
-				await stopTasksByChatId(localStorage.token, $chatId).catch((error) => {
+				await stopTasksByChatId(localStorage.token, $chatId, reason).catch((error) => {
 					toast.error(`${error}`);
 					return null;
 				});
 			} else {
 				for (const taskId of taskIds) {
-					const res = await stopTask(localStorage.token, taskId).catch((error) => {
+					const res = await stopTask(localStorage.token, taskId, reason).catch((error) => {
 						toast.error(`${error}`);
 						return null;
 					});

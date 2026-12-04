@@ -217,6 +217,11 @@ from open_webui.tasks import (
     stop_item_tasks,
     stop_task,
 )  # Import from tasks.py
+from open_webui.utils.cancel_reason import (
+    InvalidCancelReason,
+    get_cancel_reason,
+    normalize_cancel_reason,
+)
 from open_webui.utils import logger
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.folders import has_folder_write_access
@@ -1720,7 +1725,17 @@ async def chat_completion(
                                     message['done'] = True
                         event_emitter = await get_event_emitter(metadata)
                         if event_emitter:
-                            await event_emitter({'type': 'chat:tasks:cancel'})
+                            await event_emitter(
+                                {
+                                    'type': 'chat:tasks:cancel',
+                                    'data': {
+                                        # The validated intent the Pipe end hook
+                                        # also reads; lets clients/recorders pair
+                                        # the notification with the button/API.
+                                        'reason': get_cancel_reason(metadata.get('task_id')),
+                                    },
+                                }
+                            )
 
                     await asyncio.shield(emit_cancel_event())
                 except Exception:
@@ -2174,11 +2189,40 @@ async def chat_action(request: Request, action_id: str, form_data: dict, user=De
         )
 
 
+class TaskStopForm(BaseModel):
+    # Optional controlled cancellation intent: 'stop' (default for old
+    # clients) or 'send_now'. Validated against the allowlist server-side.
+    reason: str | None = None
+
+
+def resolve_stop_reason(form: TaskStopForm | None, query_reason: str | None) -> str:
+    """Pick the reason from a JSON body or query string and validate it.
+
+    Raises ``InvalidCancelReason`` for any value outside the controlled
+    vocabulary; a missing/blank reason resolves to the safe default ``stop``.
+    """
+    raw_reason = None
+    if form is not None and form.reason is not None:
+        raw_reason = form.reason
+    elif query_reason is not None:
+        raw_reason = query_reason
+    return normalize_cancel_reason(raw_reason)
+
+
 @app.post('/api/tasks/stop/{task_id}')
-async def stop_task_endpoint(request: Request, task_id: str, user=Depends(get_admin_user)):
+async def stop_task_endpoint(
+    request: Request,
+    task_id: str,
+    form_data: TaskStopForm | None = None,
+    reason: str | None = None,
+    user=Depends(get_admin_user),
+):
     try:
-        result = await stop_task(request.app.state.redis, task_id)
+        cancel_reason = resolve_stop_reason(form_data, reason)
+        result = await stop_task(request.app.state.redis, task_id, reason=cancel_reason)
         return result
+    except InvalidCancelReason as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
@@ -2229,7 +2273,13 @@ async def resume_temporary_chat(request: Request, chat_id: str, form_data: dict,
 
 
 @app.post('/api/tasks/chat/{chat_id:path}/stop')
-async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=Depends(get_verified_user)):
+async def stop_tasks_by_chat_id_endpoint(
+    request: Request,
+    chat_id: str,
+    form_data: TaskStopForm | None = None,
+    reason: str | None = None,
+    user=Depends(get_verified_user),
+):
     socket_id = get_temporary_chat_session_id(chat_id)
     chat = None
     if socket_id:
@@ -2241,15 +2291,23 @@ async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=De
         chat = await Chats.get_accessible_chat_by_id(chat_id, user, permission='write')
         if chat is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+
+    # The reason is only accepted after the caller is authorized for this chat;
+    # it is then bound to the server-enumerated task ids below.
+    try:
+        cancel_reason = resolve_stop_reason(form_data, reason)
+    except InvalidCancelReason as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
     if socket_id:
-        result = await stop_item_tasks(request.app.state.redis, chat_id)
+        result = await stop_item_tasks(request.app.state.redis, chat_id, reason=cancel_reason)
     else:
         task_ids = await Chats.filter_task_ids_by_user_id(
             chat, user.id, await list_task_ids_by_item_id(request.app.state.redis, chat_id)
         )
-        result = {'status': True, 'message': 'No tasks found.'}
+        result = {'status': True, 'message': 'No tasks found.', 'reason': cancel_reason}
         for task_id in task_ids:
-            result = await stop_task(request.app.state.redis, task_id)
+            result = await stop_task(request.app.state.redis, task_id, reason=cancel_reason)
 
     if not socket_id and str(result.get('message', '')).startswith('No tasks found'):
         messages_map = await Chats.get_messages_map_by_chat_id(chat_id) or {}
@@ -2279,6 +2337,7 @@ async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=De
             result = {
                 'status': True,
                 'message': 'Finalized pending approval message.',
+                'reason': cancel_reason,
             }
 
             event_emitter = await get_event_emitter(
@@ -2291,7 +2350,7 @@ async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=De
             )
             if event_emitter:
                 await event_emitter({'type': 'chat:completion', 'data': {'done': True, 'output': output}})
-                await event_emitter({'type': 'chat:tasks:cancel'})
+                await event_emitter({'type': 'chat:tasks:cancel', 'data': {'reason': cancel_reason}})
                 await event_emitter({'type': 'chat:active', 'data': {'active': False}})
 
     return result

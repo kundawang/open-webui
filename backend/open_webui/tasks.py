@@ -1,6 +1,7 @@
 # tasks.py
 import asyncio
 import logging
+import weakref
 from contextlib import suppress
 from itertools import groupby
 from uuid import uuid4
@@ -9,6 +10,13 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from open_webui.env import REDIS_KEY_PREFIX, REDIS_RESPONSE_STREAM_TTL, REDIS_TASK_TTL
+from open_webui.utils.cancel_reason import (
+    DEFAULT_CANCEL_REASON,
+    InvalidCancelReason,
+    clear_cancel_reason,
+    normalize_cancel_reason,
+    set_cancel_reason,
+)
 from open_webui.utils.json_codec import JSONCodec, dumps_bytes
 from open_webui.utils.misc import get_output_text
 from open_webui.utils.response import get_response_delta_key, handle_responses_streaming_event
@@ -19,6 +27,11 @@ log = logging.getLogger(__name__)
 tasks: dict[str, asyncio.Task] = {}
 item_tasks = {}
 response_streams: dict[str, dict] = {}
+
+# Reverse lookup from the running asyncio task to its server task id. The
+# in-memory stop path pops ``tasks`` before awaiting cancellation, so identity
+# scanning the id map alone would miss the task while its Pipe end hook runs.
+task_id_by_task: weakref.WeakKeyDictionary[asyncio.Task, str] = weakref.WeakKeyDictionary()
 
 
 REDIS_TASKS_KEY = f'{REDIS_KEY_PREFIX}:tasks'
@@ -48,12 +61,7 @@ async def redis_task_command_listener(app):
                     continue
                 try:
                     command = JSONCodec.loads(message['data'])
-                    if command.get('action') != 'stop':
-                        continue
-
-                    local_task = tasks.get(command.get('task_id'))
-                    if local_task:
-                        local_task.cancel()
+                    handle_task_command(command)
                 except Exception as e:
                     log.exception(f'Error handling distributed task command: {e}')
             log.warning('Redis task command listener stopped. Retrying.')
@@ -68,6 +76,40 @@ async def redis_task_command_listener(app):
 
         await asyncio.sleep(reconnect_interval)
         reconnect_interval = min(reconnect_interval * 2, REDIS_PUBSUB_MAX_RECONNECT_INTERVAL)
+
+
+def handle_task_command(command: dict):
+    """Apply one task-commands pubsub message to this process.
+
+    The stop command carries the validated cancellation ``reason``
+    (``stop``/``send_now``). Only the instance that owns the task records the
+    reason and cancels it, so the Pipe running inside that task can read the
+    intent from its end hook. A reason arriving through Redis is validated
+    again here; anything outside the controlled vocabulary falls back to the
+    safe default instead of reaching the Pipe.
+    """
+    if not isinstance(command, dict) or command.get('action') != 'stop':
+        return
+
+    task_id = command.get('task_id')
+    if not task_id:
+        return
+
+    try:
+        reason = normalize_cancel_reason(command.get('reason'))
+    except InvalidCancelReason:
+        log.warning('Ignoring invalid cancellation reason in task command %r', command.get('reason'))
+        reason = DEFAULT_CANCEL_REASON
+
+    local_task = tasks.get(task_id)
+    if local_task is None:
+        # The task lives on another instance; that instance's listener handles it.
+        return
+
+    set_cancel_reason(task_id, reason)
+    # The reason is also attached to the CancelledError so a Pipe end hook that
+    # catches asyncio.CancelledError can read it from the exception args.
+    local_task.cancel(reason)
 
 
 async def redis_task_heartbeat(app):
@@ -149,6 +191,8 @@ async def cleanup_task(redis, task_id: str, id=None):
 
     tasks.pop(task_id, None)  # Remove the task if it exists
     response_streams.pop(task_id, None)
+    # The cancellation reason is scoped to this task and must not survive it.
+    clear_cancel_reason(task_id)
 
     # If an ID is provided, remove the task from the item_tasks dictionary
     if id and task_id in item_tasks.get(id, []):
@@ -167,6 +211,7 @@ async def create_task(redis, coroutine, id=None, task_id=None):
     # Give the task a checkout routine before handing it the keys.
     task.add_done_callback(lambda t: asyncio.create_task(cleanup_task(redis, task_id, id)))
     tasks[task_id] = task
+    task_id_by_task[task] = task_id
 
     # File this task under its item ID, if it came with a return address.
     if id:
@@ -308,57 +353,91 @@ async def clear_response_stream(redis, task_id: str | None):
         response_streams.pop(task_id, None)
 
 
-async def stop_task(redis, task_id: str):
+async def stop_task(redis, task_id: str, reason: str | None = None):
     """
     Cancel a running task and remove it from the global task list.
+
+    ``reason`` is the validated cancellation intent (``stop`` / ``send_now``).
+    It is normalized at this boundary too, so every caller — HTTP endpoints,
+    chat deletion, socket handlers — can only ever propagate a controlled
+    value; omitted reasons resolve to the safe default ``stop``.
     """
+    reason = normalize_cancel_reason(reason)
+
     if redis:
         # Look up the item_id before cleanup so we can remove the set entry too
         item_id = await redis.hget(REDIS_TASKS_KEY, task_id)
         # PUBSUB: All instances check if they have this task, and stop if so.
+        # The reason rides along in the termination notification so the owning
+        # instance can expose it to the Pipe's end hook.
         await redis_send_command(
             redis,
             {
                 'action': 'stop',
                 'task_id': task_id,
+                'reason': reason,
             },
         )
         # Always clean Redis directly — hdel/srem are idempotent, safe even
         # if the done_callback on the owning process also fires cleanup.
         await redis_cleanup_task(redis, task_id, item_id or None)
-        return {'status': True, 'message': f'Task {task_id} stopped.'}
+        return {'status': True, 'message': f'Task {task_id} stopped.', 'reason': reason}
 
     task = tasks.pop(task_id, None)
     if not task:
-        return {'status': False, 'message': f'Task with ID {task_id} not found.'}
+        return {'status': False, 'message': f'Task with ID {task_id} not found.', 'reason': reason}
 
-    task.cancel()  # Request task cancellation
+    # Record before requesting cancellation so the Pipe end hook (which unwinds
+    # inside this task) can read the intent through its cancel context/helper.
+    set_cancel_reason(task_id, reason)
+    task.cancel(reason)  # Request task cancellation; reason becomes CancelledError.args[0]
     try:
         await task  # Wait for the task to handle the cancellation
     except asyncio.CancelledError:
         # Task successfully canceled
-        return {'status': True, 'message': f'Task {task_id} successfully stopped.'}
+        return {
+            'status': True,
+            'message': f'Task {task_id} successfully stopped.',
+            'reason': reason,
+        }
 
     if task.cancelled() or task.done():
-        return {'status': True, 'message': f'Task {task_id} successfully cancelled.'}
+        return {
+            'status': True,
+            'message': f'Task {task_id} successfully cancelled.',
+            'reason': reason,
+        }
 
-    return {'status': True, 'message': f'Cancellation requested for {task_id}.'}
+    return {'status': True, 'message': f'Cancellation requested for {task_id}.', 'reason': reason}
 
 
-async def stop_item_tasks(redis: Redis, item_id: str):
+async def stop_item_tasks(redis: Redis, item_id: str, reason: str | None = None):
     """
     Stop all tasks associated with a specific item ID.
+
+    The same validated reason is applied to every task of the item (a chat's
+    Stop/Send-Now action targets all of its per-model tasks).
     """
+    reason = normalize_cancel_reason(reason)
+
     task_ids = await list_task_ids_by_item_id(redis, item_id)
     if not task_ids:
-        return {'status': True, 'message': f'No tasks found for item {item_id}.'}
+        return {
+            'status': True,
+            'message': f'No tasks found for item {item_id}.',
+            'reason': reason,
+        }
 
     # Cleanup mutates the local task list while cancellation is awaited.
     for task_id in list(task_ids):
         # A task that already finished needs no stopping; continue with the rest.
-        await stop_task(redis, task_id)
+        await stop_task(redis, task_id, reason=reason)
 
-    return {'status': True, 'message': f'All tasks for item {item_id} stopped.'}
+    return {
+        'status': True,
+        'message': f'All tasks for item {item_id} stopped.',
+        'reason': reason,
+    }
 
 
 async def has_active_tasks(redis, chat_id: str) -> bool:

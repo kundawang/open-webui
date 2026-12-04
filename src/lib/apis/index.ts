@@ -2,6 +2,17 @@ import { get } from 'svelte/store';
 import { selectedTerminalId, selectedFolder, chatId } from '$lib/stores';
 import { WEBUI_BASE_URL } from '$lib/constants';
 
+// Controlled cancellation intents sent to the task-stop endpoints. The server
+// validates this against an allowlist; never put free-form text here.
+// - stop:     the Stop button (or API cancel) — the Pipe terminates external work.
+// - send_now: the Send-now queue action appends a question — the Pipe saves progress.
+export const CANCEL_REASON = {
+	STOP: 'stop',
+	SEND_NOW: 'send_now'
+} as const;
+
+export type CancelReason = (typeof CANCEL_REASON)[keyof typeof CANCEL_REASON];
+
 // Let every request reach its destination,
 // and let those who wait receive an answer worthy of their patience.
 export const getModels = async (
@@ -176,7 +187,11 @@ export const chatAction = async (token: string, action_id: string, body: ChatAct
 	return res;
 };
 
-export const stopTask = async (token: string, id: string) => {
+export const stopTask = async (
+	token: string,
+	id: string,
+	reason: CancelReason = CANCEL_REASON.STOP
+) => {
 	let error = null;
 
 	const res = await fetch(`${WEBUI_BASE_URL}/api/tasks/stop/${id}`, {
@@ -185,7 +200,8 @@ export const stopTask = async (token: string, id: string) => {
 			Accept: 'application/json',
 			'Content-Type': 'application/json',
 			...(token && { authorization: `Bearer ${token}` })
-		}
+		},
+		body: JSON.stringify({ reason })
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();
@@ -208,7 +224,11 @@ export const stopTask = async (token: string, id: string) => {
 	return res;
 };
 
-export const stopTasksByChatId = async (token: string, chat_id: string) => {
+export const stopTasksByChatId = async (
+	token: string,
+	chat_id: string,
+	reason: CancelReason = CANCEL_REASON.STOP
+) => {
 	let error = null;
 
 	const res = await fetch(`${WEBUI_BASE_URL}/api/tasks/chat/${encodeURIComponent(chat_id)}/stop`, {
@@ -217,7 +237,8 @@ export const stopTasksByChatId = async (token: string, chat_id: string) => {
 			Accept: 'application/json',
 			'Content-Type': 'application/json',
 			...(token && { authorization: `Bearer ${token}` })
-		}
+		},
+		body: JSON.stringify({ reason })
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();

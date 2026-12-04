@@ -28,6 +28,7 @@ from open_webui.socket.main import (
     get_event_emitter,
 )
 from open_webui.utils.access_control import check_model_access
+from open_webui.utils.cancel_reason import PipeCancelContext
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import (
     add_or_update_system_message,
@@ -245,12 +246,24 @@ async def generate_function_chat_completion(request, form_data, user, models: di
 
     oauth_token = await get_system_oauth_token(request, user)
 
+    # Live view of the validated cancellation intent for this exact task. The
+    # Pipe reads ``__cancel_context__.reason`` (``stop``/``send_now``) from its
+    # end hook; the value is resolved at read time because the stop request can
+    # arrive after the Pipe has started. Only Pipes that declare the parameter
+    # receive it (see get_function_params signature filtering).
+    cancel_context = PipeCancelContext(
+        task_id=metadata.get('task_id'),
+        chat_id=metadata.get('chat_id'),
+        message_id=metadata.get('message_id'),
+    )
+
     extra_params = {
         '__event_emitter__': __event_emitter__,
         '__event_call__': __event_call__,
         '__chat_id__': metadata.get('chat_id', None),
         '__session_id__': metadata.get('session_id', None),
         '__message_id__': metadata.get('message_id', None),
+        '__cancel_context__': cancel_context,
         '__task__': __task__,
         '__task_body__': __task_body__,
         '__files__': files,
