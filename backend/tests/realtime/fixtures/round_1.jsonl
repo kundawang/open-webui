@@ -1,0 +1,24 @@
+{"dir":"down","event":{"type":"input_audio_buffer.speech_started","event_id":"r1-e1","item_id":"u1_noise","audio_start_ms":0},"note":"VAD opens a noise-only segment"}
+{"dir":"down","event":{"type":"input_audio_buffer.speech_stopped","event_id":"r1-e2","item_id":"u1_noise"},"note":"VAD closes it; transcription fails (empty/noise)"}
+{"dir":"down","event":{"type":"conversation.item.input_audio_transcription.failed","event_id":"r1-e3","item_id":"u1_noise"}}
+{"dir":"up","command":{"type":"conversation.item.delete","item_id":"u1_noise"},"note":"Relay cleans the rejected segment from provider history"}
+{"dir":"down","event":{"type":"error","event_id":"r1-e4","error":{"type":"invalid_request_error","code":"item_not_found","message":"Conversation item u1_noise was not found.","item_id":"u1_noise"}},"note":"ElevenLabs no longer knows the item: deletion error is ignorable"}
+{"dir":"down","event":{"type":"input_audio_buffer.speech_started","event_id":"r1-e5","item_id":"u1_seg1","audio_start_ms":1200},"note":"Real utterance starts"}
+{"dir":"down","event":{"type":"input_audio_buffer.speech_stopped","event_id":"r1-e6","item_id":"u1_seg1"}}
+{"dir":"down","event":{"type":"conversation.item.input_audio_transcription.completed","event_id":"r1-e7","item_id":"u1_seg1","transcript":"What is the weather in Paris right now?"},"note":"Final transcript arrives"}
+{"dir":"client","command":{"type":"bridge.respond","item_id":"u1_seg1"},"note":"Existing browser persists the user message then asks the bridge to speak the transcript turn"}
+{"dir":"suppressed","note":"Auto-answer profile adapts the conflicting transcript response.create away"}
+{"dir":"down","event":{"type":"response.created","event_id":"r1-e8","response":{"id":"r1_auto","object":"realtime.response","status":"in_progress","metadata":{}}},"note":"Provider semantic VAD already created the automatic answer response, with NO metadata"}
+{"dir":"down","event":{"type":"response.output_item.done","event_id":"r1-e9","response_id":"r1_auto","item":{"id":"fc1_item","type":"function_call","call_id":"fc1","name":"generate_chat_completion","status":"completed","arguments":"{\"request\": \"What is the weather in Paris right now?\"}"}},"note":"Auto response emits the delegated chat tool call (metadata-less response)"}
+{"dir":"down","event":{"type":"response.done","event_id":"r1-e10","response":{"id":"r1_auto","status":"completed"}}}
+{"dir":"client","command":{"type":"bridge.result","call_id":"fc1","status":"completed","answer":"Paris is 12 degrees Celsius and rainy right now."},"note":"Open WebUI chat model completes; browser returns the tool result to the relay"}
+{"dir":"up","command":{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"fc1","output":"{\"status\": \"completed\", \"answer\": \"Paris is 12 degrees Celsius and rainy right now.\"}"}},"note":"Relay injects the function_call_output into provider history"}
+{"dir":"client","command":{"type":"bridge.respond","call_id":"fc1"},"note":"Browser requests the result to be spoken (explicit OpenAI tool-loop continuation)"}
+{"dir":"up","command":{"type":"response.create","response":{"tools":[],"tool_choice":"none","metadata":{"call_id":"fc1"}}},"note":"Relay sends the metadata-tagged continuation response.create (chat tool removed)"}
+{"dir":"down","event":{"type":"response.created","event_id":"r1-e11","response":{"id":"r1_speak","status":"in_progress","metadata":{"call_id":"fc1"}}},"note":"Provider speaks the tool answer; this response carries our metadata"}
+{"dir":"down","event":{"type":"response.output_audio_transcript.delta","event_id":"r1-e12","response_id":"r1_speak","item_id":"m1","delta":"Paris is"},"note":"Text stream begins before the first voice frame"}
+{"dir":"down","event":{"type":"response.output_audio.delta","event_id":"r1-e13","response_id":"r1_speak","item_id":"m1","content_index":0,"delta":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="},"note":"Voice PCM frame (64 zero bytes = 32 PCM16 samples, 24 kHz)"}
+{"dir":"down","event":{"type":"response.output_audio_transcript.delta","event_id":"r1-e14","response_id":"r1_speak","item_id":"m1","delta":" twelve degrees and rainy."}}
+{"dir":"down","event":{"type":"response.output_audio.delta","event_id":"r1-e15","response_id":"r1_speak","item_id":"m1","content_index":0,"delta":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="},"note":"Second voice frame interleaved after more text"}
+{"dir":"down","event":{"type":"response.output_audio_transcript.done","event_id":"r1-e16","response_id":"r1_speak","item_id":"m1","transcript":"Paris is twelve degrees and rainy."},"note":"Final transcript text for the spoken answer"}
+{"dir":"down","event":{"type":"response.done","event_id":"r1-e17","response":{"id":"r1_speak","status":"completed"}}}

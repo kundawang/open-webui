@@ -106,6 +106,22 @@
 	const linkedHelpClass =
 		'text-[0.6875rem] text-gray-400 dark:text-gray-600 [&_a]:text-gray-900 [&_a]:hover:underline dark:[&_a]:text-gray-300';
 
+	// The Realtime config shares the OpenAI-shaped base URL/key fields. Switching to
+	// the ElevenLabs-compatible provider selects its xi-api-key handshake and the
+	// /v1/convai/realtime endpoint; only replace an untouched OpenAI default URL.
+	const onRealtimeProviderChange = (event: Event) => {
+		realtime.AUTH_TYPE = 'api_key';
+		const target = event.currentTarget as HTMLSelectElement | null;
+		const provider = target?.value ?? realtime.PROVIDER;
+		if (
+			provider === 'elevenlabs' &&
+			(!realtime.OPENAI_API_BASE_URL ||
+				realtime.OPENAI_API_BASE_URL === 'https://api.openai.com/v1')
+		) {
+			realtime.OPENAI_API_BASE_URL = 'https://api.elevenlabs.io/v1/convai';
+		}
+	};
+
 	const getModels = async () => {
 		if (TTS_ENGINE === '') {
 			models = [];
@@ -316,9 +332,10 @@
 					<SettingsSelect
 						bind:value={realtime.PROVIDER}
 						ariaLabel={$i18n.t('Provider')}
-						on:change={() => (realtime.AUTH_TYPE = 'api_key')}
+						on:change={onRealtimeProviderChange}
 					>
 						<option value="openai">{$i18n.t('settings.audio.realtime.openai')}</option>
+						<option value="elevenlabs">{$i18n.t('settings.audio.realtime.elevenlabs')}</option>
 						<option value="azure">{$i18n.t('Azure OpenAI')}</option>
 					</SettingsSelect>
 				</AdminSettingRow>
@@ -342,17 +359,27 @@
 						)}
 						description={realtime.PROVIDER === 'azure'
 							? $i18n.t('settings.audio.realtime.azureUrlHelp')
-							: ''}
+							: realtime.PROVIDER === 'elevenlabs'
+								? $i18n.t('settings.audio.realtime.elevenlabsUrlHelp')
+								: ''}
 						forId="realtime-api-base-url"
 					>
 						<input
 							id="realtime-api-base-url"
 							class={inputClass}
 							bind:value={realtime.OPENAI_API_BASE_URL}
+							placeholder={realtime.PROVIDER === 'elevenlabs'
+								? 'https://api.elevenlabs.io/v1/convai'
+								: ''}
 						/>
 					</AdminSettingField>
 					{#if realtime.AUTH_TYPE === 'api_key'}
-						<AdminSettingField label={$i18n.t('API Key')}>
+						<AdminSettingField
+							label={$i18n.t('API Key')}
+							description={realtime.PROVIDER === 'elevenlabs'
+								? $i18n.t('settings.audio.realtime.elevenlabsKeyHelp')
+								: ''}
+						>
 							<SensitiveInput
 								variant="settings"
 								placeholder={$i18n.t('API Key')}
@@ -368,14 +395,18 @@
 						)}
 						description={realtime.PROVIDER === 'azure'
 							? $i18n.t('settings.audio.realtime.deploymentHelp')
-							: ''}
+							: realtime.PROVIDER === 'elevenlabs'
+								? $i18n.t('settings.audio.realtime.elevenlabsModelHelp')
+								: ''}
 						forId="realtime-model"
 					>
 						<input
 							id="realtime-model"
 							class={inputClass}
 							bind:value={realtime.MODEL}
-							placeholder="gpt-realtime-2.1-mini"
+							placeholder={realtime.PROVIDER === 'elevenlabs'
+								? 'eleven_realtime_v1_mini'
+								: 'gpt-realtime-2.1-mini'}
 						/>
 					</AdminSettingField>
 					<AdminSettingField label={$i18n.t('Voice')} forId="realtime-call-voice">
@@ -383,7 +414,7 @@
 							id="realtime-call-voice"
 							class={inputClass}
 							bind:value={realtime.VOICE}
-							placeholder="marin"
+							placeholder={realtime.PROVIDER === 'elevenlabs' ? 'brian' : 'marin'}
 						/>
 					</AdminSettingField>
 				</div>

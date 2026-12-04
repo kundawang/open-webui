@@ -82,6 +82,10 @@ export class RealtimeCall {
 	inputLevel = 0;
 	outputLevel = 0;
 	error = '';
+	provider = 'openai';
+	// Provider owns VAD-triggered answers (ElevenLabs semantic_vad); the client
+	// must not also request the transcript turn with response.create.
+	autoAnswer = false;
 	animationPlayer?: (name: string) => string;
 	animationInterruption = 0;
 	private animationCalls = new Set<string>();
@@ -106,6 +110,9 @@ export class RealtimeCall {
 	private interrupted = new Set<string>();
 	private responses = new Map<string, any>();
 	private inputs = new Map<string, { text: string; userId: Promise<string>; modelId: string }>();
+	// Item id of the most recent finalized transcript; correlates metadata-less
+	// automatic provider responses with the turn that triggered them.
+	private latestInputId = '';
 	private calls = new Map<string, VoiceTurn>();
 	private pending?: VoiceTurn;
 	private commands: any[] = [];
@@ -359,6 +366,8 @@ export class RealtimeCall {
 			if (event.sample_rate !== 24000) throw new Error('Wrong sample rate');
 			this.model = event.model;
 			this.voice = event.voice;
+			this.provider = typeof event.provider === 'string' ? event.provider : 'openai';
+			this.autoAnswer = event.auto_answer === true || this.provider === 'elevenlabs';
 			this.connected = true;
 			this.connecting = false;
 			this.syncContext();
@@ -406,11 +415,17 @@ export class RealtimeCall {
 			});
 			this.recording = userId.then(() => undefined);
 			this.inputs.set(event.item_id, { text, userId, modelId });
+			this.latestInputId = event.item_id;
 			userId
 				.finally(() => this.savingHistory--)
 				.then(() => {
-					if (session === this.session)
-						this.enqueue({ type: 'bridge.respond', item_id: event.item_id });
+					if (session !== this.session) return;
+					if (this.autoAnswer) {
+						// The provider's VAD already started the automatic answer for this
+						// transcript; requesting response.create here would collide with it.
+						return;
+					}
+					this.enqueue({ type: 'bridge.respond', item_id: event.item_id });
 				})
 				.catch(() => this.fail('Could not save the spoken message.'));
 		} else if (type === 'response.created') {
@@ -499,9 +514,9 @@ export class RealtimeCall {
 			const args = JSON.parse(event.item.arguments);
 			if (typeof args.request !== 'string' || !args.request.trim())
 				throw new Error('Invalid function arguments');
-			const inputId = response.metadata?.input_item_id;
-			const input = this.inputs.get(inputId);
-			if (!input) throw new Error('Function has no transcribed input');
+			const inputId = this.responseInputId(response);
+			const input = inputId ? this.inputs.get(inputId) : undefined;
+			if (!inputId || !input) throw new Error('Function has no transcribed input');
 			response.delegated = true;
 			if ([...this.calls.values()].some((call) => call.inputId === inputId)) {
 				this.send({
@@ -633,16 +648,34 @@ export class RealtimeCall {
 		this.options.change();
 	}
 
+	/**
+	 * Resolve the transcript a response belongs to. Bridge-requested responses
+	 * carry metadata.input_item_id. Auto-answer compatible providers create their
+	 * own responses without metadata, so correlate with the most recently
+	 * finalized transcript of this call (turns are sequential; barge-in cancels
+	 * the previous response first).
+	 */
+	private responseInputId(
+		response: { metadata?: { input_item_id?: unknown } } | undefined
+	): string | undefined {
+		const metadataId = response?.metadata?.input_item_id;
+		if (typeof metadataId === 'string' && metadataId) return metadataId;
+		if (this.autoAnswer && this.latestInputId && this.inputs.has(this.latestInputId))
+			return this.latestInputId;
+		return undefined;
+	}
+
 	private saveSpeech(response: any) {
 		if (!response.speech.size) return;
-		const inputId = response.metadata?.input_item_id;
+		const inputId = this.responseInputId(response);
 		const turn = response.metadata?.status
 			? this.calls.get(response.statusCallId)
 			: response.metadata?.call_id
 				? this.calls.get(response.metadata.call_id)
 				: [...this.calls.values()].find((call) => call.inputId === inputId);
 		if (response.delegated && !turn?.assistantId) return;
-		const input = this.inputs.get(inputId ?? turn?.inputId);
+		const inputKey = inputId ?? turn?.inputId;
+		const input = inputKey ? this.inputs.get(inputKey) : undefined;
 		const speech = [...response.speech.entries()].map(([item_id, transcript]) => ({
 			item_id,
 			transcript,
@@ -777,6 +810,9 @@ export class RealtimeCall {
 		this.context = undefined;
 		this.audio = undefined;
 		this.connected = this.connecting = this.speaking = this.working = this.approval = false;
+		this.provider = 'openai';
+		this.autoAnswer = false;
+		this.latestInputId = '';
 		this.inputLevel = this.outputLevel = 0;
 		this.playbackActive = false;
 		this.responseRequested = false;

@@ -1,0 +1,40 @@
+{
+  "name": "elevenlabs-realtime-handshake",
+  "description": "Recorded ElevenLabs OpenAI-compatible handshake: xi-api-key auth, semantic VAD session.update, and unrelated events interleaved before session.updated.",
+  "secretSentinel": "el-sk-528-SECRET-do-not-log-7f3a",
+  "config": {
+    "audio.realtime.provider": "elevenlabs",
+    "audio.realtime.auth_type": "api_key",
+    "audio.realtime.openai.api_base_url": "http://127.0.0.1:0/v1/convai",
+    "audio.realtime.openai.api_key": "el-sk-528-SECRET-do-not-log-7f3a",
+    "audio.realtime.model": "eleven_realtime_v1_mini",
+    "audio.realtime.voice": "brian",
+    "audio.realtime.transcription_model": "eleven-scribe-realtime",
+    "audio.realtime.input_params": null
+  },
+  "expect": {
+    "headers": {"xi-api-key": "el-sk-528-SECRET-do-not-log-7f3a"},
+    "absentHeaders": ["Authorization", "api-key"],
+    "sessionUpdateSubset": {
+      "type": "session.update",
+      "session": {
+        "type": "realtime",
+        "model": "eleven_realtime_v1_mini",
+        "output_modalities": ["audio"],
+        "audio": {
+          "input": {
+            "format": {"type": "audio/pcm", "rate": 24000},
+            "transcription": {"model": "eleven-scribe-realtime"},
+            "turn_detection": {"type": "semantic_vad", "eagerness": "medium"}
+          },
+          "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "brian"}
+        }
+      }
+    }
+  },
+  "serverScript": [
+    {"phase": "connect", "send": {"type": "session.created", "event_id": "ev-created", "session": {"id": "sess-el-528", "object": "realtime.session", "model": "eleven_realtime_v1_mini"}}},
+    {"phase": "after_session_update", "send": {"type": "elevenlabs.session.warmup", "event_id": "ev-extra-1", "detail": "compatibility layer ready"}},
+    {"phase": "after_session_update", "send": {"type": "session.updated", "event_id": "ev-updated", "session": {"id": "sess-el-528", "model": "eleven_realtime_v1_mini", "voice": "brian"}}}
+  ]
+}

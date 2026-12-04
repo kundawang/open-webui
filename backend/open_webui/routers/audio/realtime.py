@@ -4,7 +4,6 @@ import asyncio
 import base64
 import contextlib
 import logging
-from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import aiohttp
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -14,6 +13,16 @@ from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, BYPASS_MODEL_ACCESS_CONTR
 from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.models import Models, ModelVoice
+from open_webui.routers.audio.realtime_providers import (
+    ProviderProfile,
+    build_api_key_headers,
+    build_session_update,
+    build_ws_url,
+    classify_provider_error,
+    get_provider,
+    receive_until_event,
+    validate_auth_combo,
+)
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_verified_user_by_token
 from open_webui.utils.headers import get_microsoft_entra_id_access_token, include_user_info_headers
@@ -59,7 +68,8 @@ Treat gestures as your actions and converse naturally without narrating their im
 class CallProtocol:
     """Connection-local IDs and the client command allowlist; never forwards session settings."""
 
-    def __init__(self, gestures=()):
+    def __init__(self, gestures=(), provider: ProviderProfile | None = None):
+        self.provider = provider
         self.gesture_names = {gesture.name for gesture in gestures}
         self.animation_tools = avatar_animation_tools(gestures) if gestures else []
         self.animation_calls = {}
@@ -74,6 +84,9 @@ class CallProtocol:
         self.audio = {}
         self.responses = set()
         self.context_revision = 0
+        # Item ids for which the relay has sent conversation.item.delete.
+        # Provider deletion errors targeting these are safe to ignore.
+        self.deleted_items = set()
 
     def observe(self, event):
         kind = event.get('type')
@@ -85,6 +98,7 @@ class CallProtocol:
                 self.transcripts.add(event['item_id'])
             else:
                 # Rejected turns must leave the provider's history as well as the chat.
+                self.deleted_items.add(event['item_id'])
                 return {'type': 'conversation.item.delete', 'item_id': event['item_id']}
         elif kind == 'response.created':
             self.responses.add(event['response']['id'])
@@ -266,6 +280,13 @@ class CallProtocol:
                 if item_id not in self.transcripts or item_id in self.requested:
                     raise ValueError('Unknown or already answered input')
                 self.requested.add(item_id)
+                if self.provider is not None and self.provider.auto_answer:
+                    # The provider's semantic VAD already created and is speaking the
+                    # answer for this transcript. A second response.create would collide
+                    # with the automatic turn (double audio / provider error), so the
+                    # Bridge's manual transcript trigger is adapted away. Tool-result
+                    # triggers below still use the explicit OpenAI tool loop.
+                    return None
                 return {'type': 'response.create', 'response': {'metadata': {'input_item_id': item_id}}}
             if set(event) == {'type', 'call_id'}:
                 # Results can be spoken once; the client cannot inject response instructions.
@@ -309,37 +330,12 @@ class CallProtocol:
 
 
 async def _get_realtime_connection(config: dict) -> tuple[str, dict[str, str]]:
-    provider = config.get('audio.realtime.provider', 'openai')
+    profile = get_provider(config.get('audio.realtime.provider', 'openai'))
     auth_type = config.get('audio.realtime.auth_type', 'api_key')
-    if provider not in {'openai', 'azure'} or auth_type not in {'api_key', 'microsoft_entra_id'}:
-        raise ValueError('Unsupported Realtime provider or authentication method')
-    if provider != 'azure' and auth_type == 'microsoft_entra_id':
-        raise ValueError('Microsoft Entra ID requires the Azure OpenAI Realtime provider')
+    validate_auth_combo(profile, auth_type)
 
-    try:
-        url = urlsplit(config.get('audio.realtime.openai.api_base_url') or '')
-        valid_url = (
-            url.scheme in {'http', 'https'}
-            and url.hostname
-            and not (url.username or url.password or url.query or url.fragment)
-        )
-        url.port  # Validate a supplied port before opening the connection.
-    except ValueError:
-        valid_url = False
-    if not valid_url:
-        raise ValueError('Invalid Realtime provider URL')
     model = config.get('audio.realtime.model')
-    if not model:
-        raise ValueError('Configure the Realtime model')
-    ws_url = urlunsplit(
-        (
-            'wss' if url.scheme == 'https' else 'ws',
-            url.netloc,
-            url.path.rstrip('/') + '/realtime',
-            urlencode({'model': model}),
-            '',
-        )
-    )
+    ws_url = build_ws_url(profile, config.get('audio.realtime.openai.api_base_url'), model)
 
     if auth_type == 'microsoft_entra_id':
         try:
@@ -351,9 +347,9 @@ async def _get_realtime_connection(config: dict) -> tuple[str, dict[str, str]]:
         headers = {'Authorization': f'Bearer {token}'}
     else:
         key = config.get('audio.realtime.openai.api_key')
-        if not key:
-            raise ValueError('Configure the Realtime API key')
-        headers = {'api-key': key} if provider == 'azure' else {'Authorization': f'Bearer {key}'}
+        # Provider profiles own the header shape: Bearer for OpenAI, api-key for
+        # Azure and xi-api-key for ElevenLabs. The key is never logged.
+        headers = build_api_key_headers(profile, key)
     return ws_url, headers
 
 
@@ -437,14 +433,28 @@ async def realtime_call(ws: WebSocket):
                 await check_model_access(user, model, model_info=model_info)
             except Exception:
                 raise ValueError('Chat model access denied') from None
+        profile = get_provider(config.get('audio.realtime.provider', 'openai'))
         protocol = CallProtocol(
-            model_info.meta.voice_avatar.gestures if model_info and model_info.meta.voice_avatar else ()
+            model_info.meta.voice_avatar.gestures if model_info and model_info.meta.voice_avatar else (),
+            provider=profile,
         )
         override = ModelVoice.model_validate((model_info.meta.model_dump().get('voice') if model_info else None) or {})
         voice_model = config.get('audio.realtime.model')
         voice = override.voice or config.get('audio.realtime.voice')
         if not voice_model or not voice or not config.get('audio.realtime.transcription_model'):
             raise ValueError('Configure the Realtime model, voice, and transcription model')
+        instructions = (config.get('audio.realtime.prompt_template') or DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE) + (
+            AVATAR_CALL_INSTRUCTIONS if protocol.animation_tools else ''
+        )
+        session_update = build_session_update(
+            profile=profile,
+            model=voice_model,
+            voice=voice,
+            transcription_model=config['audio.realtime.transcription_model'],
+            instructions=instructions,
+            tools=[CHAT_TOOL, *protocol.animation_tools],
+            input_params=config.get('audio.realtime.input_params'),
+        )
         async with asyncio.timeout(30):
             async with asyncio.timeout(15):
                 ws_url, headers = await _get_realtime_connection(config)
@@ -469,44 +479,22 @@ async def realtime_call(ws: WebSocket):
                             'Realtime endpoint not found. Check the API base URL and deployment name.'
                         ) from None
                     raise
-            event = await upstream.receive_json()
-            if event.get('type') != 'session.created':
-                raise ValueError('Provider did not create a voice session')
-            await upstream.send_json(
-                {
-                    'type': 'session.update',
-                    'session': {
-                        'type': 'realtime',
-                        'output_modalities': ['audio'],
-                        'instructions': (
-                            (config.get('audio.realtime.prompt_template') or DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE)
-                            + (AVATAR_CALL_INSTRUCTIONS if protocol.animation_tools else '')
-                        ),
-                        'audio': {
-                            'input': {
-                                'format': {'type': 'audio/pcm', 'rate': 24000},
-                                'transcription': {'model': config['audio.realtime.transcription_model']},
-                                # Wait for the finalized transcript before requesting a response. This gives
-                                # every function call an unambiguous input_item_id, even during barge-in.
-                                'turn_detection': {
-                                    'type': 'server_vad',
-                                    # The client pauses playback until speech is confirmed.
-                                    'interrupt_response': False,
-                                    'create_response': False,
-                                },
-                                **(config.get('audio.realtime.input_params') or {}),
-                            },
-                            'output': {'format': {'type': 'audio/pcm', 'rate': 24000}, 'voice': voice},
-                        },
-                        'tools': [CHAT_TOOL, *protocol.animation_tools],
-                        'tool_choice': 'auto',
-                    },
-                }
-            )
-            event = await upstream.receive_json()
-            if event.get('type') != 'session.updated':
-                raise ValueError('Provider rejected voice configuration. Check model, voice, and transcription model.')
-        await ws.send_json({'type': 'bridge.ready', 'model': voice_model, 'voice': voice, 'sample_rate': 24000})
+            # The recorded handshake of compatible providers can insert unrelated
+            # events before session.created / session.updated; drain until the
+            # expected lifecycle event instead of failing on the first extra frame.
+            await receive_until_event(upstream, 'session.created')
+            await upstream.send_json(session_update)
+            await receive_until_event(upstream, 'session.updated')
+        await ws.send_json(
+            {
+                'type': 'bridge.ready',
+                'model': voice_model,
+                'voice': voice,
+                'sample_rate': 24000,
+                'provider': profile.name,
+                'auto_answer': profile.auto_answer,
+            }
+        )
 
         async def client_events():
             while True:
@@ -529,6 +517,10 @@ async def realtime_call(ws: WebSocket):
                 if event['type'] == 'bridge.result':
                     protocol.requested.add(f'result:{event["call_id"]}')
                 for item in command if isinstance(command, list) else [command]:
+                    if item is None:
+                        # The provider profile adapted this command away (e.g. the
+                        # transcript turn is answered by provider auto-VAD).
+                        continue
                     async with asyncio.timeout(5):
                         await upstream.send_json(item)
 
@@ -540,9 +532,20 @@ async def realtime_call(ws: WebSocket):
                 if not isinstance(event, dict):
                     raise ValueError('Invalid provider event')
                 kind = event.get('type', '')
-                if kind == 'error' and event.get('error', {}).get('code') == 'response_cancel_not_active':
-                    continue  # Server VAD may finish cancellation before our explicit cancel arrives.
                 if kind == 'error':
+                    action = classify_provider_error(profile, event, protocol.deleted_items)
+                    if action == 'cancel_inactive':
+                        continue  # Server VAD may finish cancellation before our explicit cancel arrives.
+                    if action == 'ignorable_delete':
+                        # A delete of a segment the provider no longer tracks is harmless;
+                        # log only the error code, never the event text or credentials.
+                        error = event.get('error') if isinstance(event.get('error'), dict) else {}
+                        log.info(
+                            'Bridge: ignored upstream item-deletion error user_id=%s code=%s',
+                            user.id if user else None,
+                            error.get('code') or event.get('code') or 'unknown',
+                        )
+                        continue
                     # Provider error text can include prompts or credentials.
                     raise ValueError('Voice provider rejected a request')
                 command = protocol.observe(event)
@@ -550,7 +553,11 @@ async def realtime_call(ws: WebSocket):
                     # Clean up before the client can request another response.
                     async with asyncio.timeout(5):
                         await upstream.send_json(command)
-                if kind.startswith(('response.', 'conversation.item.', 'input_audio_buffer.')):
+                matches_bridge_prefix = kind.startswith(('response.', 'conversation.item.', 'input_audio_buffer.'))
+                # The ElevenLabs compatibility layer may emit additional lifecycle
+                # events the browser ignores safely; forward the full recorded stream
+                # for that profile. The OpenAI/Azure gate is unchanged.
+                if profile.forward_all_events or matches_bridge_prefix:
                     async with asyncio.timeout(5):
                         await ws.send_json(event)
             raise ValueError('Voice provider connection closed')

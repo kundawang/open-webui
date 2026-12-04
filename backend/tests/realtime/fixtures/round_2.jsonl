@@ -1,0 +1,21 @@
+{"dir":"down","event":{"type":"input_audio_buffer.speech_started","event_id":"r2-e1","item_id":"u2_seg1","audio_start_ms":0},"note":"Second call turn: follow-up question"}
+{"dir":"down","event":{"type":"input_audio_buffer.speech_stopped","event_id":"r2-e2","item_id":"u2_seg1"}}
+{"dir":"down","event":{"type":"conversation.item.input_audio_transcription.completed","event_id":"r2-e3","item_id":"u2_seg1","transcript":"And what about tomorrow?"}}
+{"dir":"client","command":{"type":"bridge.respond","item_id":"u2_seg1"},"note":"Same browser behavior as round 1"}
+{"dir":"suppressed","note":"Adapted away for the auto-answer provider"}
+{"dir":"down","event":{"type":"response.created","event_id":"r2-e4","response":{"id":"r2_auto","status":"in_progress","metadata":{}}},"note":"Metadata-less automatic response for the follow-up"}
+{"dir":"down","event":{"type":"conversation.item.input_audio_transcription.completed","event_id":"r2-e5","item_id":"u2_noise","transcript":"  "},"note":"A noise-only segment is rejected and deleted"}
+{"dir":"up","command":{"type":"conversation.item.delete","item_id":"u2_noise"}}
+{"dir":"down","event":{"type":"error","event_id":"r2-e6","error":{"message":"Failed to delete conversation item: item u2_noise does not exist."}},"note":"Deletion error without a known code: message matches the ignorable not-found shape"}
+{"dir":"down","event":{"type":"response.output_item.done","event_id":"r2-e7","response_id":"r2_auto","item":{"id":"fc2_item","type":"function_call","call_id":"fc2","name":"generate_chat_completion","status":"completed","arguments":"{\"request\": \"And what about tomorrow? (context: Paris weather today is 12C rainy)\"}"}}}
+{"dir":"down","event":{"type":"response.done","event_id":"r2-e8","response":{"id":"r2_auto","status":"completed"}}}
+{"dir":"client","command":{"type":"bridge.result","call_id":"fc2","status":"completed","answer":"Tomorrow in Paris will be 10 degrees Celsius and sunny."}}
+{"dir":"up","command":{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"fc2","output":"{\"status\": \"completed\", \"answer\": \"Tomorrow in Paris will be 10 degrees Celsius and sunny.\"}"}}}
+{"dir":"client","command":{"type":"bridge.respond","call_id":"fc2"}}
+{"dir":"up","command":{"type":"response.create","response":{"tools":[],"tool_choice":"none","metadata":{"call_id":"fc2"}}}}
+{"dir":"down","event":{"type":"response.created","event_id":"r2-e9","response":{"id":"r2_speak","status":"in_progress","metadata":{"call_id":"fc2"}}}}
+{"dir":"down","event":{"type":"response.output_audio_transcript.delta","event_id":"r2-e10","response_id":"r2_speak","item_id":"m2","delta":"Tomorrow in Paris"}}
+{"dir":"down","event":{"type":"response.output_audio.delta","event_id":"r2-e11","response_id":"r2_speak","item_id":"m2","content_index":0,"delta":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}}
+{"dir":"down","event":{"type":"response.output_audio_transcript.delta","event_id":"r2-e12","response_id":"r2_speak","item_id":"m2","delta":" will be ten degrees and sunny."}}
+{"dir":"down","event":{"type":"response.output_audio_transcript.done","event_id":"r2-e13","response_id":"r2_speak","item_id":"m2","transcript":"Tomorrow in Paris will be ten degrees and sunny."}}
+{"dir":"down","event":{"type":"response.done","event_id":"r2-e14","response":{"id":"r2_speak","status":"completed"}}}

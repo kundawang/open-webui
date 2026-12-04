@@ -1,0 +1,10 @@
+{"dir":"down","event":{"type":"input_audio_buffer.speech_started","event_id":"d-e1","item_id":"u_direct","audio_start_ms":0}}
+{"dir":"down","event":{"type":"input_audio_buffer.speech_stopped","event_id":"d-e2","item_id":"u_direct"}}
+{"dir":"down","event":{"type":"conversation.item.input_audio_transcription.completed","event_id":"d-e3","item_id":"u_direct","transcript":"Say hello in French."}}
+{"dir":"client","command":{"type":"bridge.respond","item_id":"u_direct"}}
+{"dir":"suppressed","note":"Auto provider answers directly"}
+{"dir":"down","event":{"type":"response.created","event_id":"d-e4","response":{"id":"r_direct","status":"in_progress","metadata":{}}}}
+{"dir":"down","event":{"type":"response.output_audio_transcript.delta","event_id":"d-e5","response_id":"r_direct","item_id":"mD","delta":"Bonjour!"}}
+{"dir":"down","event":{"type":"response.output_audio.delta","event_id":"d-e6","response_id":"r_direct","item_id":"mD","content_index":0,"delta":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}}
+{"dir":"down","event":{"type":"response.output_audio_transcript.done","event_id":"d-e7","response_id":"r_direct","item_id":"mD","transcript":"Bonjour! Comment allez-vous?"}}
+{"dir":"down","event":{"type":"response.done","event_id":"d-e8","response":{"id":"r_direct","status":"completed"}}}
