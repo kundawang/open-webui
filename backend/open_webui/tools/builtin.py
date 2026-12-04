@@ -8,6 +8,7 @@ IMPORTANT: DO NOT IMPORT THIS MODULE DIRECTLY IN OTHER PARTS OF THE CODEBASE.
 
 import asyncio
 import logging
+import re
 import time
 from typing import Literal, Optional
 from urllib.parse import unquote
@@ -4386,6 +4387,38 @@ async def update_task(
 # Automation tools
 
 
+# Long automation prompts are returned in fixed-size character chunks so a
+# model can page through the complete instructions without one oversized
+# tool result. The default keeps each result comfortably within context.
+AUTOMATION_PROMPT_CHUNK_DEFAULT = 4000
+AUTOMATION_PROMPT_CHUNK_MAX = 12000
+
+# Credential-shaped keys are redacted wherever they appear in an automation
+# projection. Automation rows reference terminal servers by id; the actual
+# connection credentials live in the server connection configuration and are
+# never part of an automation row, but this guard also covers extension data.
+_AUTOMATION_SENSITIVE_KEY_RE = re.compile(
+    r'(credential|secret|token|password|passwd|api[_\-]?key|apikey|'
+    r'private[_\-]?key|authorization|auth(?:orization)?|cookie|session)',
+    re.IGNORECASE,
+)
+
+
+def _redact_automation_sensitive(value):
+    """Recursively redact credential-like mapping keys in an automation view."""
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            if isinstance(key, str) and _AUTOMATION_SENSITIVE_KEY_RE.search(key):
+                redacted[key] = '[redacted]'
+            else:
+                redacted[key] = _redact_automation_sensitive(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_automation_sensitive(item) for item in value]
+    return value
+
+
 async def _validate_owned_automation_folder(user_id: str, folder_id: Optional[str]) -> Optional[str]:
     if not folder_id:
         return None
@@ -4434,7 +4467,13 @@ async def create_automation(
         return JSONCodec.dumps({'error': 'User context not available'})
 
     try:
-        from open_webui.models.automations import AutomationData, AutomationForm, Automations, AutomationTarget
+        from open_webui.models.automations import (
+            AutomationData,
+            AutomationForm,
+            Automations,
+            AutomationTarget,
+            automation_version,
+        )
         from open_webui.models.users import Users
         from open_webui.routers.automations import check_automation_limits
         from open_webui.utils.automations import next_n_runs_ns, next_run_ns, validate_rrule
@@ -4491,6 +4530,7 @@ async def create_automation(
             {
                 'status': 'success',
                 'id': automation.id,
+                'version': automation_version(automation),
                 'name': automation.name,
                 'folder_id': automation.folder_id,
                 'model_id': model_id,
@@ -4505,6 +4545,177 @@ async def create_automation(
         return JSONCodec.dumps({'error': str(e)})
 
 
+async def get_automation(
+    automation_id: str,
+    chunk: int = 0,
+    chunk_size: int = AUTOMATION_PROMPT_CHUNK_DEFAULT,
+    __request__: Request = None,
+    __user__: dict = None,
+) -> str:
+    """
+    Read the complete configuration of one automation by its ID.
+
+    Use this before update_automation: list_automations only returns a prompt
+    snippet, while this tool returns the exact original RRULE schedule and the
+    full prompt plus model, destination and terminal settings, so an update can
+    change only the intended fields instead of overwriting the rest.
+
+    The response includes a stable ``version`` token. Pass it as
+    ``expected_version`` to update_automation for conflict checking: if the
+    automation was changed by another session after this read, the update is
+    rejected with code "version_conflict" and the current version; read it again
+    and reapply the edit.
+
+    Long prompts are split into character chunks. Every response carries a
+    ``prompt_chunks`` object with ``index``, ``chunk_size``, ``prompt_length``,
+    ``total_chunks``, ``has_more`` and ``next_chunk``. When ``has_more`` is true,
+    call this tool again with ``chunk=<next_chunk>`` and concatenate the returned
+    ``prompt`` strings in index order to recover the complete prompt.
+
+    Runtime credentials and server-internal fields (for example extension
+    metadata and database owner columns) are never included. A missing id and an
+    id owned by another user return the same not-found response, so other users'
+    automation content can never be discovered or read.
+
+    :param automation_id: The ID of the automation to read (from list_automations)
+    :param chunk: Zero-based index of the prompt chunk to return (default: 0)
+    :param chunk_size: Characters per prompt chunk (default: 4000, hard cap: 12000)
+    :return: JSON with the full automation configuration, version, and one prompt chunk
+    """
+    if __request__ is None:
+        return JSONCodec.dumps({'error': 'Request context not available'})
+
+    if not __user__:
+        return JSONCodec.dumps({'error': 'User context not available'})
+
+    # Tool arguments may arrive as strings from some model callers.
+    try:
+        chunk_index = int(chunk)
+    except (TypeError, ValueError):
+        chunk_index = 0
+    try:
+        chunk_chars = int(chunk_size)
+    except (TypeError, ValueError):
+        chunk_chars = AUTOMATION_PROMPT_CHUNK_DEFAULT
+    chunk_index = max(chunk_index, 0)
+    chunk_chars = max(1, min(chunk_chars, AUTOMATION_PROMPT_CHUNK_MAX))
+
+    automation_id = str(automation_id or '').strip()
+    if not automation_id:
+        return JSONCodec.dumps(
+            {'error': 'automation_id is required', 'code': 'invalid_automation_id'},
+            ensure_ascii=False,
+        )
+
+    try:
+        from open_webui.models.automations import Automations, automation_version
+        from open_webui.models.users import Users
+        from open_webui.utils.automations import next_n_runs_ns
+
+        user_id = __user__.get('id')
+        automation = await Automations.get_by_id(automation_id)
+
+        # One uniform answer for "does not exist" and "not yours": never leak
+        # existence, ownership or any configuration of another user's automation.
+        if not automation or automation.user_id != user_id:
+            return JSONCodec.dumps(
+                {'error': 'Automation not found or access denied', 'code': 'not_found'},
+                ensure_ascii=False,
+            )
+
+        data = automation.data or {}
+        prompt_text = data.get('prompt', '') or ''
+        prompt_length = len(prompt_text)
+        total_chunks = max(1, (prompt_length + chunk_chars - 1) // chunk_chars)
+        version = automation_version(automation)
+
+        if chunk_index >= total_chunks:
+            return JSONCodec.dumps(
+                {
+                    'error': (f'Prompt chunk {chunk_index} is out of range (total_chunks={total_chunks})'),
+                    'code': 'chunk_out_of_range',
+                    'id': automation.id,
+                    'version': version,
+                    'prompt_chunks': {
+                        'index': chunk_index,
+                        'chunk_size': chunk_chars,
+                        'prompt_length': prompt_length,
+                        'total_chunks': total_chunks,
+                        'has_more': False,
+                        'next_chunk': None,
+                    },
+                },
+                ensure_ascii=False,
+            )
+
+        start = chunk_index * chunk_chars
+        prompt_chunk = prompt_text[start : start + chunk_chars]
+        has_more = chunk_index + 1 < total_chunks
+
+        tz = None
+        user = await Users.get_user_by_id(user_id)
+        if user:
+            tz = user.timezone
+
+        rrule = data.get('rrule', '') or ''
+        next_runs: list[int] = []
+        if rrule:
+            try:
+                next_runs = await next_n_runs_ns(rrule, tz=tz)
+            except Exception:
+                log.warning(
+                    f'get_automation: failed to expand schedule runs for {automation.id}',
+                    exc_info=True,
+                )
+
+        # Explicit allow-list projection of the stored configuration. ``meta``
+        # and the owner/DB columns are server-internal and intentionally omitted;
+        # the recursive redactor is defense-in-depth for nested credential keys.
+        config = _redact_automation_sensitive(
+            {
+                'id': automation.id,
+                'name': automation.name,
+                'version': version,
+                'folder_id': automation.folder_id,
+                'is_active': automation.is_active,
+                'rrule': rrule,
+                'model_id': data.get('model_id', '') or '',
+                'target': data.get('target') or {'type': 'chat'},
+                'terminal': data.get('terminal'),
+                'schedule': {
+                    'rrule': rrule,
+                    'timezone': tz,
+                    'next_runs': next_runs,
+                },
+                'created_at': automation.created_at,
+                'updated_at': automation.updated_at,
+                'last_run_at': automation.last_run_at,
+                'next_run_at': automation.next_run_at,
+            }
+        )
+
+        return JSONCodec.dumps(
+            {
+                'status': 'success',
+                **config,
+                'prompt': prompt_chunk,
+                'prompt_chunks': {
+                    'index': chunk_index,
+                    'chunk_size': chunk_chars,
+                    'returned_chars': len(prompt_chunk),
+                    'prompt_length': prompt_length,
+                    'total_chunks': total_chunks,
+                    'has_more': has_more,
+                    'next_chunk': chunk_index + 1 if has_more else None,
+                },
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        log.exception(f'get_automation error: {e}')
+        return JSONCodec.dumps({'error': str(e), 'code': 'unexpected_error'})
+
+
 async def update_automation(
     automation_id: str,
     name: Optional[str] = None,
@@ -4512,11 +4723,23 @@ async def update_automation(
     rrule: Optional[str] = None,
     model_id: Optional[str] = None,
     folder_id: Optional[str] = '',
+    expected_version: Optional[str] = None,
+    version: Optional[str] = None,
     __request__: Request = None,
     __user__: dict = None,
 ) -> str:
     """
     Update an existing automation. Only the provided fields are changed; omitted fields stay the same.
+
+    Read the automation with get_automation first and pass its returned ``version``
+    token as ``expected_version``. If the automation was modified concurrently after
+    that read, the update is rejected with code "version_conflict" and the current
+    version; call get_automation again and reapply the intended change. Omit
+    ``expected_version`` to update without a concurrency check.
+
+    Fields not named in this call (including the original rrule, full prompt,
+    model, target and terminal configuration) are merged from the stored
+    configuration, so a partial update never resets the other settings.
 
     :param automation_id: The ID of the automation to update
     :param name: New name for the automation (optional)
@@ -4524,7 +4747,9 @@ async def update_automation(
     :param rrule: New iCalendar RRULE schedule string (optional). See create_automation for format examples.
     :param model_id: New model ID to use (optional); blank values are ignored
     :param folder_id: New owner-owned folder ID (optional); omit or pass blank to keep unchanged, pass null to clear
-    :return: JSON with the updated automation details
+    :param expected_version: Version token from get_automation for optimistic conflict checking (optional)
+    :param version: Alias for expected_version; the token returned by get_automation (optional)
+    :return: JSON with the updated automation details and its new version
     """
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
@@ -4533,7 +4758,15 @@ async def update_automation(
         return JSONCodec.dumps({'error': 'User context not available'})
 
     try:
-        from open_webui.models.automations import AutomationData, AutomationForm, Automations, AutomationTarget
+        from open_webui.models.automations import (
+            AutomationData,
+            AutomationForm,
+            AutomationTarget,
+            AutomationTerminalConfig,
+            AutomationVersionConflict,
+            Automations,
+            automation_version,
+        )
         from open_webui.models.users import Users
         from open_webui.routers.automations import check_automation_limits
         from open_webui.utils.automations import next_n_runs_ns, next_run_ns, validate_rrule
@@ -4544,16 +4777,35 @@ async def update_automation(
             return JSONCodec.dumps({'error': 'User not found'})
 
         automation = await Automations.get_by_id(automation_id)
-        if not automation:
-            return JSONCodec.dumps({'error': 'Automation not found'})
-        if automation.user_id != user_id:
-            return JSONCodec.dumps({'error': 'Access denied'})
+        # Same uniform answer as get_automation for missing vs forbidden ids.
+        if not automation or automation.user_id != user_id:
+            return JSONCodec.dumps(
+                {'error': 'Automation not found or access denied', 'code': 'not_found'},
+                ensure_ascii=False,
+            )
 
-        # Merge provided fields with existing values
+        version_token = expected_version if expected_version is not None else version
+        expected_updated_at: Optional[int] = None
+        if version_token is not None and str(version_token).strip() != '':
+            try:
+                expected_updated_at = int(str(version_token).strip())
+            except (TypeError, ValueError):
+                return JSONCodec.dumps(
+                    {
+                        'error': 'Invalid version token; use the version returned by get_automation',
+                        'code': 'invalid_version',
+                    },
+                    ensure_ascii=False,
+                )
+
+        # Merge provided fields with existing values. The terminal runtime
+        # config and extension metadata are not parameters of this tool, so they
+        # are carried over instead of being wiped by a full-form rebuild.
+        existing_data = automation.data or {}
         new_name = name if name is not None else automation.name
-        new_prompt = prompt if prompt is not None else automation.data.get('prompt', '')
-        new_model_id = model_id.strip() if model_id and model_id.strip() else automation.data.get('model_id', '')
-        new_rrule = rrule if rrule is not None else automation.data.get('rrule', '')
+        new_prompt = prompt if prompt is not None else existing_data.get('prompt', '')
+        new_model_id = model_id.strip() if model_id and model_id.strip() else existing_data.get('model_id', '')
+        new_rrule = rrule if rrule is not None else existing_data.get('rrule', '')
         if folder_id is None:
             new_folder_id = None
         elif not folder_id.strip():
@@ -4576,6 +4828,7 @@ async def update_automation(
         except HTTPException as e:
             return JSONCodec.dumps({'error': e.detail})
 
+        preserved_terminal = existing_data.get('terminal')
         tz = user.timezone
         form = AutomationForm(
             name=new_name,
@@ -4584,21 +4837,53 @@ async def update_automation(
                 prompt=new_prompt,
                 model_id=new_model_id,
                 rrule=new_rrule,
-                target=AutomationTarget(**automation.data['target']) if automation.data.get('target') else None,
+                terminal=(
+                    AutomationTerminalConfig(**preserved_terminal)
+                    if isinstance(preserved_terminal, dict) and preserved_terminal
+                    else None
+                ),
+                target=AutomationTarget(**existing_data['target']) if existing_data.get('target') else None,
             ),
+            meta=automation.meta,
             is_active=automation.is_active,
         )
 
-        updated = await Automations.update_by_id(automation_id, form, await next_run_ns(new_rrule, tz=tz))
+        try:
+            updated = await Automations.update_by_id(
+                automation_id,
+                form,
+                await next_run_ns(new_rrule, tz=tz),
+                expected_version=expected_updated_at,
+            )
+        except AutomationVersionConflict as conflict:
+            return JSONCodec.dumps(
+                {
+                    'error': (
+                        'Automation changed since it was read. Call get_automation again '
+                        'and reapply the change with the current version.'
+                    ),
+                    'code': 'version_conflict',
+                    'current_version': conflict.current_version,
+                },
+                ensure_ascii=False,
+            )
+
+        if not updated:
+            return JSONCodec.dumps(
+                {'error': 'Automation not found or access denied', 'code': 'not_found'},
+                ensure_ascii=False,
+            )
 
         return JSONCodec.dumps(
             {
                 'status': 'success',
                 'id': updated.id,
+                'version': automation_version(updated),
                 'name': updated.name,
                 'folder_id': updated.folder_id,
                 'model_id': new_model_id,
                 'target': updated.data.get('target'),
+                'terminal': updated.data.get('terminal'),
                 'is_active': updated.is_active,
                 'next_runs': await next_n_runs_ns(new_rrule, tz=tz),
             },

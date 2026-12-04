@@ -63,6 +63,7 @@ from open_webui.tools.builtin import (
     fetch_url,
     generate_image,
     generate_video,
+    get_automation,
     get_current_timestamp,
     grep_chat_files,
     grep_knowledge_files,
@@ -960,7 +961,14 @@ async def get_builtin_tools(
         and await has_user_permission('automations')
     ):
         builtin_functions.extend(
-            [create_automation, update_automation, list_automations, toggle_automation, delete_automation]
+            [
+                get_automation,
+                list_automations,
+                create_automation,
+                update_automation,
+                toggle_automation,
+                delete_automation,
+            ]
         )
 
     # Calendar tools - search/create/update/delete events

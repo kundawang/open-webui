@@ -121,6 +121,26 @@ class AutomationListResponse(BaseModel):
     total: int
 
 
+class AutomationVersionConflict(Exception):
+    """Raised when an optimistic-concurrency update uses a stale version token."""
+
+    def __init__(self, current_version: str):
+        self.current_version = str(current_version)
+        super().__init__(f'Automation version conflict; current version is {self.current_version}')
+
+
+def automation_version(automation: AutomationModel) -> str:
+    """Stable version token for an automation configuration.
+
+    The row's nanosecond ``updated_at`` is rewritten only by configuration
+    writes (create/update/toggle/folder clear); run activity bumps
+    ``last_run_at`` only. It is therefore a stable token that changes exactly
+    when the stored configuration changes and can be used for compare-and-set
+    updates.
+    """
+    return str(automation.updated_at)
+
+
 # Automation Table
 
 
@@ -230,9 +250,47 @@ class AutomationTable:
         id: str,
         form: AutomationForm,
         next_run_at: int,
+        expected_version: Optional[str | int] = None,
         db: Optional[AsyncSession] = None,
     ) -> Optional[AutomationModel]:
         async with get_async_db_context(db) as db:
+            # Optimistic concurrency path: the version predicate is evaluated
+            # inside the UPDATE itself, so two concurrent writes that both
+            # started from the same read version cannot both succeed.
+            if expected_version is not None and str(expected_version).strip() != '':
+                try:
+                    expected_updated_at = int(str(expected_version).strip())
+                except (TypeError, ValueError):
+                    raise ValueError('expected_version must be the version token returned by get_automation')
+
+                now = int(time.time_ns())
+                values = {
+                    'name': form.name,
+                    'folder_id': form.folder_id,
+                    'data': form.data.model_dump(),
+                    'meta': form.meta,
+                    'next_run_at': next_run_at,
+                    'updated_at': now,
+                }
+                if form.is_active is not None:
+                    values['is_active'] = form.is_active
+
+                result = await db.execute(
+                    update(Automation)
+                    .where(Automation.id == id, Automation.updated_at == expected_updated_at)
+                    .values(**values)
+                )
+                await db.commit()
+
+                if result.rowcount == 0:
+                    row = await db.get(Automation, id)
+                    if not row:
+                        return None
+                    raise AutomationVersionConflict(str(row.updated_at))
+
+                row = await db.get(Automation, id)
+                return AutomationModel.model_validate(row)
+
             row = await db.get(Automation, id)
             if not row:
                 return None
