@@ -13,6 +13,7 @@ import wave
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Literal, Optional
+from urllib.parse import quote as urlquote
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import aiofiles
@@ -97,6 +98,9 @@ TTS_CONFIG_KEYS = {
     'AZURE_SPEECH_OUTPUT_FORMAT': 'audio.tts.azure.speech_output_format',
     'MISTRAL_API_KEY': 'audio.tts.mistral.api_key',
     'MISTRAL_API_BASE_URL': 'audio.tts.mistral.api_base_url',
+    'GEMINI_API_KEY': 'audio.tts.gemini.api_key',
+    'GEMINI_API_BASE_URL': 'audio.tts.gemini.api_base_url',
+    'GEMINI_STYLE': 'audio.tts.gemini.style',
 }
 
 REALTIME_CONFIG_KEYS = {
@@ -272,6 +276,9 @@ class TTSConfigForm(BaseModel):
     AZURE_SPEECH_OUTPUT_FORMAT: str
     MISTRAL_API_KEY: str
     MISTRAL_API_BASE_URL: str
+    GEMINI_API_KEY: str = ''
+    GEMINI_API_BASE_URL: str = ''
+    GEMINI_STYLE: Optional[str] = None
 
 
 class STTConfigForm(BaseModel):
@@ -748,6 +755,311 @@ async def _tts_mistral(request, payload, file_path, file_body_path, user):
         await _raise_tts_error(exc, r)
 
 
+# ---------------------------------------------------------------------------
+# Native Gemini TTS (generateContent with responseModalities=["AUDIO"])
+# ---------------------------------------------------------------------------
+
+GEMINI_DEFAULT_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+GEMINI_DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts'
+GEMINI_DEFAULT_TTS_VOICE = 'Kore'
+GEMINI_TTS_SAMPLE_RATE = 24000
+GEMINI_TTS_CHANNELS = 1
+GEMINI_TTS_SAMPLE_WIDTH = 2  # L16 = 16-bit signed little-endian PCM
+
+# Prebuilt Gemini TTS voices (voiceName -> short delivery description).
+GEMINI_TTS_VOICES: dict[str, str] = {
+    'Zephyr': 'Bright',
+    'Puck': 'Upbeat',
+    'Charon': 'Informative',
+    'Kore': 'Firm',
+    'Fenrir': 'Excitable',
+    'Leda': 'Youthful',
+    'Orus': 'Firm',
+    'Aoede': 'Breezy',
+    'Callirrhoe': 'Easy-going',
+    'Autonoe': 'Bright',
+    'Enceladus': 'Breathy',
+    'Iapetus': 'Clear',
+    'Umbriel': 'Easy-going',
+    'Algieba': 'Smooth',
+    'Despina': 'Smooth',
+    'Erinome': 'Clear',
+    'Algenib': 'Gravelly',
+    'Rasalgethi': 'Informative',
+    'Laomedeia': 'Upbeat',
+    'Achernar': 'Soft',
+    'Alnilam': 'Firm',
+    'Schedar': 'Even',
+    'Gacrux': 'Mature',
+    'Pulcherrima': 'Forward',
+    'Achird': 'Friendly',
+    'Zubenelgenubi': 'Casual',
+    'Vindemiatrix': 'Gentle',
+    'Sadachbia': 'Lively',
+    'Sadaltager': 'Knowledgeable',
+    'Sulafat': 'Warm',
+}
+
+GEMINI_TTS_MODELS: list[dict[str, str]] = [
+    {'id': 'gemini-2.5-flash-preview-tts', 'name': 'Gemini 2.5 Flash TTS (Preview)'},
+    {'id': 'gemini-2.5-pro-preview-tts', 'name': 'Gemini 2.5 Pro TTS (Preview)'},
+    {'id': 'gemini-3.8-flash-tts', 'name': 'Gemini 3.8 Flash TTS'},
+    {'id': 'gemini-3.8-flash-lite-tts', 'name': 'Gemini 3.8 Flash Lite TTS'},
+]
+
+
+class GeminiTTSResponseError(ValueError):
+    """A Gemini generateContent TTS response was empty or undecodable.
+
+    Messages are safe to surface to clients and logs: they never contain the
+    API key or request headers.
+    """
+
+
+def build_gemini_tts_request(
+    *,
+    api_key: str,
+    api_base_url: str,
+    model: str,
+    voice: str,
+    text: str,
+    style: Optional[str] = None,
+) -> tuple[str, dict[str, str], dict]:
+    """Build the ``generateContent`` AUDIO request for native Gemini TTS.
+
+    Authentication is sent via the ``x-goog-api-key`` header (not a
+    ``?key=`` query parameter) so the secret cannot end up in request URLs,
+    access logs, or provider-error URL representations.
+    """
+    base_url = (api_base_url or GEMINI_DEFAULT_API_BASE_URL).strip().rstrip('/')
+    model_id = (model or GEMINI_DEFAULT_TTS_MODEL).strip()
+    voice_name = (voice or GEMINI_DEFAULT_TTS_VOICE).strip()
+
+    # The configured base URL is the versioned API root (e.g.
+    # https://generativelanguage.googleapis.com/v1beta), matching the other
+    # TTS providers and the existing Gemini image integration.
+    url = f'{base_url}/models/{urlquote(model_id, safe="")}:generateContent'
+    headers = {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': api_key,
+    }
+
+    part: dict = {'text': text}
+    style_text = style.strip() if isinstance(style, str) else ''
+    if style_text:
+        # Optional sustained delivery direction. The transcript stays verbatim
+        # in ``text``; style is carried as structured speech metadata.
+        part['speech_metadata'] = {'style': style_text}
+
+    payload = {
+        'contents': [{'role': 'user', 'parts': [part]}],
+        'generationConfig': {
+            'responseModalities': ['AUDIO'],
+            'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice_name}}},
+        },
+    }
+    return url, headers, payload
+
+
+def parse_gemini_audio_mime(mime_type: str) -> tuple[str, int, int]:
+    """Parse ``media/type;param=value`` Gemini inlineData metadata.
+
+    Returns ``(lowercase_media_type, sample_rate, channels)``, defaulting to
+    the standard Gemini TTS format: 24 kHz, mono.
+    """
+    raw = mime_type or ''
+    media_type = raw.split(';', 1)[0].strip().lower()
+    params: dict[str, str] = {}
+    for parameter in raw.split(';')[1:]:
+        if '=' in parameter:
+            key, value = parameter.strip().split('=', 1)
+            params[key.strip().lower()] = value.strip()
+
+    try:
+        sample_rate = int(params.get('rate', GEMINI_TTS_SAMPLE_RATE) or GEMINI_TTS_SAMPLE_RATE)
+    except ValueError:
+        sample_rate = GEMINI_TTS_SAMPLE_RATE
+    try:
+        channels = int(params.get('channels', GEMINI_TTS_CHANNELS) or GEMINI_TTS_CHANNELS)
+    except ValueError:
+        channels = GEMINI_TTS_CHANNELS
+    return media_type, sample_rate, max(channels, 1)
+
+
+def pcm_to_wav_bytes(
+    pcm: bytes,
+    sample_rate: int = GEMINI_TTS_SAMPLE_RATE,
+    channels: int = GEMINI_TTS_CHANNELS,
+    sample_width: int = GEMINI_TTS_SAMPLE_WIDTH,
+) -> bytes:
+    """Wrap raw little-endian PCM in a browser-playable WAV container."""
+    audio_buffer = io.BytesIO()
+    with wave.open(audio_buffer, 'wb') as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(sample_width)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm)
+    return audio_buffer.getvalue()
+
+
+def parse_gemini_tts_audio(response: dict) -> tuple[bytes, int, int, bool]:
+    """Validate a Gemini ``generateContent`` response and extract its audio.
+
+    Returns ``(audio_bytes, sample_rate, channels, already_wav)``. Gemini
+    TTS normally returns base64-encoded L16 PCM (``audio/L16;codec=pcm;
+    rate=24000``); responses that already carry a WAV container are passed
+    through after validation.
+
+    Raises :class:`GeminiTTSResponseError` for empty candidates, missing audio
+    parts, undecodable base64, or PCM that is not frame-aligned.
+    """
+    if not isinstance(response, dict):
+        raise GeminiTTSResponseError('Gemini response is not a JSON object.')
+
+    candidates = response.get('candidates')
+    if not isinstance(candidates, list) or not candidates:
+        raise GeminiTTSResponseError('Gemini returned no speech candidates.')
+
+    inline_data: Optional[dict] = None
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        content = candidate.get('content')
+        if not isinstance(content, dict):
+            continue
+        parts = content.get('parts')
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            inline = part.get('inlineData') or part.get('inline_data')
+            if isinstance(inline, dict) and inline.get('data'):
+                inline_data = inline
+                break
+        if inline_data is not None:
+            break
+
+    if inline_data is None:
+        raise GeminiTTSResponseError('Gemini candidate contained no audio data.')
+
+    mime_type = str(inline_data.get('mimeType') or inline_data.get('mime_type') or '')
+    encoded_audio = inline_data.get('data')
+    if not isinstance(encoded_audio, str) or not encoded_audio.strip():
+        raise GeminiTTSResponseError('Gemini audio data is empty.')
+
+    try:
+        audio_bytes = base64.b64decode(encoded_audio, validate=False)
+    except (ValueError, TypeError) as exc:
+        raise GeminiTTSResponseError('Gemini audio data is not valid base64.') from exc
+
+    if not audio_bytes:
+        raise GeminiTTSResponseError('Gemini audio payload decoded to zero bytes.')
+
+    media_type, sample_rate, channels = parse_gemini_audio_mime(mime_type)
+
+    if media_type in ('audio/wav', 'audio/x-wav', 'audio/wave') or audio_bytes[:4] == b'RIFF':
+        try:
+            with wave.open(io.BytesIO(audio_bytes), 'rb') as wav_file:
+                # Read the container's own format; the WAV is served as-is and
+                # is playable by the existing <audio> player at any bit depth.
+                sample_rate = wav_file.getframerate() or sample_rate
+                channels = wav_file.getnchannels() or channels
+        except wave.Error as exc:
+            raise GeminiTTSResponseError('Gemini returned an invalid WAV audio payload.') from exc
+        return audio_bytes, sample_rate, channels, True
+
+    # Default Gemini TTS payload: headerless 16-bit signed little-endian PCM.
+    frame_size = GEMINI_TTS_SAMPLE_WIDTH * channels
+    if len(audio_bytes) % frame_size != 0:
+        raise GeminiTTSResponseError(
+            f'Gemini PCM audio length ({len(audio_bytes)} bytes) is not aligned to {frame_size}-byte frames.'
+        )
+
+    return audio_bytes, sample_rate, channels, False
+
+
+async def _tts_gemini(request, payload, file_path, file_body_path, user):
+    """Generate speech via the native Gemini generateContent TTS API."""
+    api_key = await Config.get('audio.tts.gemini.api_key')
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise HTTPException(status_code=400, detail='Configure a Gemini API key for the Gemini TTS engine.')
+    api_key = api_key.strip()
+
+    api_base_url = await Config.get('audio.tts.gemini.api_base_url') or GEMINI_DEFAULT_API_BASE_URL
+    style = await Config.get('audio.tts.gemini.style')
+    model = payload.get('model') or await Config.get('audio.tts.model') or GEMINI_DEFAULT_TTS_MODEL
+    voice = payload.get('voice') or await Config.get('audio.tts.voice') or GEMINI_DEFAULT_TTS_VOICE
+    text = payload.get('input', '')
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=400, detail='Speech input must be nonempty text.')
+
+    # Persist the resolved request metadata (mirrors the OpenAI handler); the
+    # endpoint already normalizes these fields, so this is idempotent there.
+    payload['model'] = str(model)
+    payload['voice'] = str(voice)
+    payload['style'] = style if isinstance(style, str) else ''
+
+    url, headers, request_body = build_gemini_tts_request(
+        api_key=api_key,
+        api_base_url=str(api_base_url),
+        model=str(model),
+        voice=str(voice),
+        text=text,
+        style=style if isinstance(style, str) else None,
+    )
+    if ENABLE_FORWARD_USER_INFO_HEADERS:
+        headers = include_user_info_headers(headers, user)
+
+    r = None
+    try:
+        session = await get_session()
+        r = await session.post(
+            url=url,
+            json=request_body,
+            headers=headers,
+            ssl=AIOHTTP_CLIENT_SESSION_SSL,
+        )
+        r.raise_for_status()
+        response = await r.json()
+
+        audio_bytes, sample_rate, channels, already_wav = parse_gemini_tts_audio(response)
+        if already_wav:
+            wav_bytes = audio_bytes
+        else:
+            wav_bytes = pcm_to_wav_bytes(audio_bytes, sample_rate=sample_rate, channels=channels)
+
+        # Publish only complete files; simultaneous requests may synthesize the same cache key.
+        temporary_path = file_path.with_name(f'{file_path.name}.{uuid.uuid4().hex}.tmp')
+        try:
+            async with aiofiles.open(temporary_path, 'wb') as f:
+                await f.write(wav_bytes)
+            os.replace(temporary_path, file_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+        async with aiofiles.open(file_body_path, 'w') as f:
+            await f.write(JSONCodec.dumps(payload))
+
+        log.info(
+            'Gemini TTS synthesized %d bytes of WAV audio (model=%s, voice=%s)',
+            len(wav_bytes),
+            model,
+            voice,
+        )
+        return FileResponse(file_path, media_type='audio/wav')
+    except GeminiTTSResponseError as exc:
+        log.warning('Gemini TTS returned unusable audio: %s', exc)
+        raise HTTPException(status_code=502, detail=f'Gemini TTS audio error: {exc}') from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # The key travels only in the x-goog-api-key header; log the failure
+        # without request headers or the URL query string.
+        log.exception('Gemini TTS synthesis failed')
+        await _raise_tts_error(exc, r)
+
+
 # Dispatcher map: engine name -> handler
 _TTS_ENGINES = {
     'openai': _tts_openai,
@@ -756,6 +1068,7 @@ _TTS_ENGINES = {
     'azure': _tts_azure,
     'transformers': _tts_transformers,
     'mistral': _tts_mistral,
+    'gemini': _tts_gemini,
 }
 
 
@@ -811,6 +1124,28 @@ async def speech(request: Request, user=Depends(get_verified_user)):
             await Config.get('audio.tts.realtime.prompt_template') or DEFAULT_REALTIME_TTS_PROMPT_TEMPLATE
         )
         name = hashlib.sha256(JSONCodec.dumps({'engine': engine, **payload}).encode('utf-8')).hexdigest()
+    elif engine == 'gemini':
+        try:
+            payload = JSONCodec.loads(body)
+        except (ValueError, TypeError):
+            raise HTTPException(400, 'Invalid JSON payload') from None
+        if not isinstance(payload, dict):
+            raise HTTPException(400, 'Speech payload must be an object.')
+        text = payload.get('input')
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(400, 'Speech input must be nonempty text.')
+        model = payload.get('model') or await Config.get('audio.tts.model') or GEMINI_DEFAULT_TTS_MODEL
+        voice = payload.get('voice') or await Config.get('audio.tts.voice') or GEMINI_DEFAULT_TTS_VOICE
+        style = await Config.get('audio.tts.gemini.style') or ''
+        payload = {
+            'input': text,
+            'model': str(model),
+            'voice': str(voice),
+            'style': style if isinstance(style, str) else '',
+        }
+        # Include the optional style in the cache key so changing the style
+        # does not serve audio synthesized with a previous instruction.
+        name = hashlib.sha256(JSONCodec.dumps({'engine': engine, **payload}).encode('utf-8')).hexdigest()
     else:
         name = hashlib.sha256(
             body
@@ -819,7 +1154,7 @@ async def speech(request: Request, user=Depends(get_verified_user)):
             + (b':slim' if USE_SLIM else b'')
         ).hexdigest()
 
-    extension = 'wav' if engine == 'openai-realtime' else 'mp3'
+    extension = 'wav' if engine in ('openai-realtime', 'gemini') else 'mp3'
     file_path = SPEECH_CACHE_DIR.joinpath(f'{name}.{extension}')
     file_body_path = SPEECH_CACHE_DIR.joinpath(f'{name}.json')
 
@@ -832,8 +1167,8 @@ async def speech(request: Request, user=Depends(get_verified_user)):
             subject_id=name,
             data={'engine': engine, 'cached': True},
         )
-        content_type = 'audio/wav' if engine == 'openai-realtime' else None
-        if USE_SLIM and engine != 'openai-realtime':
+        content_type = 'audio/wav' if engine in ('openai-realtime', 'gemini') else None
+        if USE_SLIM and engine not in ('openai-realtime', 'gemini'):
             async with aiofiles.open(file_path.with_suffix('.mime')) as f:
                 content_type = await f.read()
         return FileResponse(file_path, media_type=content_type)
@@ -1606,6 +1941,9 @@ async def get_available_models(request: Request) -> list[dict]:
     elif engine == 'mistral':
         available_models = [{'id': 'voxtral-mini-tts-2603'}]
 
+    elif engine == 'gemini':
+        available_models = GEMINI_TTS_MODELS
+
     return available_models
 
 
@@ -1716,6 +2054,9 @@ async def get_available_voices(request) -> dict:
                     return result
             except Exception as e:
                 log.error(f'Error fetching Mistral voices: {e}')
+
+    if engine == 'gemini':
+        return dict(GEMINI_TTS_VOICES)
 
     return {}
 

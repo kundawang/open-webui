@@ -67,6 +67,9 @@
 	let TTS_AZURE_SPEECH_OUTPUT_FORMAT = '';
 	let TTS_MISTRAL_API_KEY = '';
 	let TTS_MISTRAL_API_BASE_URL = '';
+	let TTS_GEMINI_API_KEY = '';
+	let TTS_GEMINI_API_BASE_URL = '';
+	let TTS_GEMINI_STYLE = '';
 
 	let STT_OPENAI_API_BASE_URL = '';
 	let STT_OPENAI_API_KEY = '';
@@ -113,6 +116,9 @@
 		AUDIO_TTS_AZURE_SPEECH_OUTPUT_FORMAT: TTS_AZURE_SPEECH_OUTPUT_FORMAT,
 		AUDIO_TTS_MISTRAL_API_KEY: TTS_MISTRAL_API_KEY,
 		AUDIO_TTS_MISTRAL_API_BASE_URL: TTS_MISTRAL_API_BASE_URL,
+		AUDIO_TTS_GEMINI_API_KEY: TTS_GEMINI_API_KEY,
+		AUDIO_TTS_GEMINI_API_BASE_URL: TTS_GEMINI_API_BASE_URL,
+		AUDIO_TTS_GEMINI_STYLE: TTS_GEMINI_STYLE,
 		AUDIO_STT_OPENAI_API_BASE_URL: STT_OPENAI_API_BASE_URL,
 		AUDIO_STT_OPENAI_API_KEY: STT_OPENAI_API_KEY,
 		AUDIO_STT_OPENAI_API_REQUEST_FORMAT: STT_OPENAI_API_REQUEST_FORMAT,
@@ -175,6 +181,9 @@
 		AUDIO_TTS_AZURE_SPEECH_BASE_URL: $i18n.t('settings.admin.audio.ttsAzureSpeechBaseUrl.label'),
 		AUDIO_TTS_MISTRAL_API_BASE_URL: $i18n.t('settings.admin.audio.ttsMistralApiBaseUrl.label'),
 		AUDIO_TTS_MISTRAL_API_KEY: $i18n.t('settings.admin.audio.ttsMistralApiKey.label'),
+		AUDIO_TTS_GEMINI_API_BASE_URL: $i18n.t('settings.admin.audio.ttsGeminiApiBaseUrl.label'),
+		AUDIO_TTS_GEMINI_API_KEY: $i18n.t('settings.admin.audio.ttsGeminiApiKey.label'),
+		AUDIO_TTS_GEMINI_STYLE: $i18n.t('settings.admin.audio.ttsGeminiStyle.label'),
 		AUDIO_TTS_VOICE: $i18n.t('settings.admin.audio.ttsVoice.label'),
 		AUDIO_TTS_MODEL: $i18n.t('settings.admin.audio.ttsModel.label'),
 		AUDIO_TTS_OPENAI_PARAMS: $i18n.t('settings.admin.audio.additionalParameters.label'),
@@ -190,7 +199,8 @@
 		'AUDIO_STT_MISTRAL_API_KEY',
 		'AUDIO_TTS_OPENAI_API_KEY',
 		'AUDIO_TTS_API_KEY',
-		'AUDIO_TTS_MISTRAL_API_KEY'
+		'AUDIO_TTS_MISTRAL_API_KEY',
+		'AUDIO_TTS_GEMINI_API_KEY'
 	];
 
 	type Voice = {
@@ -302,6 +312,9 @@
 				AZURE_SPEECH_OUTPUT_FORMAT: TTS_AZURE_SPEECH_OUTPUT_FORMAT,
 				MISTRAL_API_KEY: TTS_MISTRAL_API_KEY,
 				MISTRAL_API_BASE_URL: TTS_MISTRAL_API_BASE_URL,
+				GEMINI_API_KEY: TTS_GEMINI_API_KEY,
+				GEMINI_API_BASE_URL: TTS_GEMINI_API_BASE_URL,
+				GEMINI_STYLE: TTS_GEMINI_STYLE,
 				SPLIT_ON: TTS_SPLIT_ON
 			},
 			stt: {
@@ -360,6 +373,9 @@
 			TTS_AZURE_SPEECH_OUTPUT_FORMAT = res.tts.AZURE_SPEECH_OUTPUT_FORMAT;
 			TTS_MISTRAL_API_KEY = res.tts.MISTRAL_API_KEY;
 			TTS_MISTRAL_API_BASE_URL = res.tts.MISTRAL_API_BASE_URL;
+			TTS_GEMINI_API_KEY = res.tts.GEMINI_API_KEY;
+			TTS_GEMINI_API_BASE_URL = res.tts.GEMINI_API_BASE_URL;
+			TTS_GEMINI_STYLE = res.tts.GEMINI_STYLE ?? '';
 
 			realtime = {
 				...realtime,
@@ -829,6 +845,9 @@
 						} else if (value === 'mistral') {
 							TTS_VOICE = '';
 							TTS_MODEL = 'voxtral-mini-tts-2603';
+						} else if (value === 'gemini') {
+							TTS_VOICE = 'Kore';
+							TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 						} else {
 							TTS_VOICE = '';
 							TTS_MODEL = '';
@@ -848,6 +867,7 @@
 					<option value="elevenlabs">{$i18n.t('ElevenLabs')}</option>
 					<option value="azure">{$i18n.t('Azure AI Speech')}</option>
 					<option value="mistral">{$i18n.t('MistralAI')}</option>
+					<option value="gemini">{$i18n.t('Gemini')}</option>
 				</SettingsSelect>
 			</AdminSettingRow>
 
@@ -935,6 +955,31 @@
 							variant="settings"
 							placeholder={$i18n.t('settings.admin.audio.ttsMistralApiKey.label')}
 							bind:value={TTS_MISTRAL_API_KEY}
+							required
+						/>
+					</AdminSettingField>
+				</div>
+			{:else if TTS_ENGINE === 'gemini'}
+				<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+					<AdminSettingField
+						label={$i18n.t('settings.admin.audio.ttsGeminiApiBaseUrl.label')}
+						forId="tts-gemini-api-base-url"
+					>
+						<input
+							id="tts-gemini-api-base-url"
+							class={inputClass}
+							placeholder="https://generativelanguage.googleapis.com/v1beta"
+							bind:value={TTS_GEMINI_API_BASE_URL}
+							required
+						/>
+					</AdminSettingField>
+					<AdminSettingField
+						label={$i18n.t('settings.admin.audio.ttsGeminiApiKey.label')}
+					>
+						<SensitiveInput
+							variant="settings"
+							placeholder={$i18n.t('settings.admin.audio.ttsGeminiApiKey.label')}
+							bind:value={TTS_GEMINI_API_KEY}
 							required
 						/>
 					</AdminSettingField>
@@ -1098,6 +1143,52 @@
 							</a>
 						</div>
 					</AdminSettingField>
+				</div>
+			{:else if TTS_ENGINE === 'gemini'}
+				<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+					<AdminSettingField
+						label={$i18n.t('settings.admin.audio.ttsVoice.label')}
+						forId="tts-gemini-voice-input"
+					>
+						<TTSVoiceInput
+							bind:value={TTS_VOICE}
+							voices={providerVoices}
+							placeholder={$i18n.t('Select a voice')}
+							className={inputClass}
+						/>
+					</AdminSettingField>
+					<AdminSettingField
+						label={$i18n.t('settings.admin.audio.ttsModel.label')}
+						forId="tts-gemini-model"
+					>
+						<input
+							id="tts-gemini-model"
+							list="tts-model-list"
+							class={inputClass}
+							bind:value={TTS_MODEL}
+							placeholder={$i18n.t('Select a model')}
+						/>
+					</AdminSettingField>
+				</div>
+				<AdminSettingField
+					label={$i18n.t('settings.admin.audio.ttsGeminiStyle.label')}
+					description={$i18n.t('settings.admin.audio.ttsGeminiStyle.description')}
+					forId="tts-gemini-style"
+				>
+					<input
+						id="tts-gemini-style"
+						class={inputClass}
+						bind:value={TTS_GEMINI_STYLE}
+						placeholder={$i18n.t('e.g. cheerful and friendly (optional)')}
+					/>
+				</AdminSettingField>
+				<div class="mt-1 {linkedHelpClass}">
+					<a
+						href="https://ai.google.dev/gemini-api/docs/speech-generation"
+						target="_blank"
+					>
+						{$i18n.t('Click here to see available Gemini voices and models.')}
+					</a>
 				</div>
 			{/if}
 

@@ -1673,6 +1673,15 @@ AUDIO_TTS_MISTRAL_API_KEY = os.getenv('AUDIO_TTS_MISTRAL_API_KEY', '')
 
 AUDIO_TTS_MISTRAL_API_BASE_URL = os.getenv('AUDIO_TTS_MISTRAL_API_BASE_URL', 'https://api.mistral.ai/v1')
 
+AUDIO_TTS_GEMINI_API_KEY = os.getenv('AUDIO_TTS_GEMINI_API_KEY', '')
+
+AUDIO_TTS_GEMINI_API_BASE_URL = os.getenv(
+    'AUDIO_TTS_GEMINI_API_BASE_URL', 'https://generativelanguage.googleapis.com/v1beta'
+)
+
+# Optional sustained delivery direction for native Gemini TTS (e.g. "cheerful and friendly").
+AUDIO_TTS_GEMINI_STYLE = os.getenv('AUDIO_TTS_GEMINI_STYLE', '')
+
 # WebUI
 
 
@@ -3247,6 +3256,9 @@ DEFAULT_CONFIG = {
     'audio.tts.azure.speech_output_format': AUDIO_TTS_AZURE_SPEECH_OUTPUT_FORMAT,
     'audio.tts.mistral.api_key': AUDIO_TTS_MISTRAL_API_KEY,
     'audio.tts.mistral.api_base_url': AUDIO_TTS_MISTRAL_API_BASE_URL,
+    'audio.tts.gemini.api_key': AUDIO_TTS_GEMINI_API_KEY,
+    'audio.tts.gemini.api_base_url': AUDIO_TTS_GEMINI_API_BASE_URL,
+    'audio.tts.gemini.style': AUDIO_TTS_GEMINI_STYLE,
     'webui.url': WEBUI_URL,
     'ui.enable_signup': ENABLE_SIGNUP,
     'ui.enable_login_form': ENABLE_LOGIN_FORM,
