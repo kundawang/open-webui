@@ -84,6 +84,10 @@ from open_webui.tasks import append_response_stream, clear_response_stream, save
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.files import get_owner_accessible_folder_files
 from open_webui.utils.access_control.folders import has_folder_access
+from open_webui.utils.approval_context import (
+    attach_pending_approval_contexts,
+    verify_resumed_approval_context,
+)
 from open_webui.utils.ask_user import stage_ask_user_tool_calls
 from open_webui.utils.audit import log_model_usage
 from open_webui.utils.auth import get_verified_user_by_id
@@ -3309,7 +3313,30 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         try:
             history = [call for call in output if call.get('type') == 'function_call']
             history = history[: next(i for i, call in enumerate(history) if call.get('call_id') == item['call_id'])]
-            params, result, tool, tool_type = await execute_tool_call(form_data, metadata, event_caller, item, history)
+            # The pause persisted a server-bound context (read versions plus
+            # chat/user/tool/resource fingerprints). Re-verify it against the
+            # current state and restore the read versions before the write runs.
+            # A stale/forged context yields a tool error and skips the callable.
+            context_error = await verify_resumed_approval_context(
+                request=request,
+                metadata=metadata,
+                user=user,
+                item=item,
+            )
+            if context_error is not None:
+                log.warning(
+                    'Tool call %s (%s) rejected on resume by approval context: code=%s',
+                    item.get('call_id'),
+                    item.get('name'),
+                    context_error.get('code'),
+                )
+                params, result = {}, context_error
+                tool = metadata.get('tools', {}).get(item.get('name', ''))
+                tool_type = tool.get('type', '') if tool else ''
+            else:
+                params, result, tool, tool_type = await execute_tool_call(
+                    form_data, metadata, event_caller, item, history
+                )
             files, embeds = [], []
             if result is None and tool is None:
                 result = (
@@ -3407,7 +3434,9 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             return True
 
 
-async def pause_for_tool_approval(chat_id: str, message_id: str, output: list[dict], form_data: dict, metadata: dict):
+async def pause_for_tool_approval(
+    chat_id: str, message_id: str, output: list[dict], form_data: dict, metadata: dict, request: Request | None = None
+):
     result_call_ids = {
         item.get('call_id') for item in output if item.get('type') == 'function_call_output' and item.get('call_id')
     }
@@ -3427,6 +3456,11 @@ async def pause_for_tool_approval(chat_id: str, message_id: str, output: list[di
                 has_pending_approval = True
             elif item.get('status') in {'in_progress', 'completed'}:
                 item['status'] = 'queued'
+
+    # Bind the turn's server-side read versions and entity versions to each
+    # paused call. This manifest is persisted with the output and survives the
+    # resolve -> resume request boundary; the client cannot supply it.
+    await attach_pending_approval_contexts(output=output, request=request, metadata=metadata)
 
     await Chats.upsert_message_to_chat_by_id_and_message_id(
         chat_id,
@@ -5923,6 +5957,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 full_output(),
                                 form_data,
                                 metadata,
+                                request=request,
                             )
                         await event_emitter({'type': 'chat:completion', 'data': {'output': full_output()}})
                         return
@@ -5945,6 +5980,7 @@ async def streaming_chat_response_handler(response, ctx):
                             full_output(),
                             form_data,
                             metadata,
+                            request=request,
                         )
                         await event_emitter(
                             {
@@ -6088,7 +6124,12 @@ async def streaming_chat_response_handler(response, ctx):
                     if any(call.get('status') == 'pending' for call in response_tool_calls):
                         # Include all completed results before pausing the remaining calls.
                         await pause_for_tool_approval(
-                            metadata['chat_id'], metadata['message_id'], full_output(), form_data, metadata
+                            metadata['chat_id'],
+                            metadata['message_id'],
+                            full_output(),
+                            form_data,
+                            metadata,
+                            request=request,
                         )
                         await event_emitter({'type': 'chat:completion', 'data': {'output': full_output()}})
                         return

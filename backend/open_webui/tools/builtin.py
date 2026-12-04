@@ -1356,6 +1356,7 @@ async def view_note(
     page_id: Optional[str] = None,
     __request__: Request = None,
     __user__: dict = None,
+    __metadata__: dict = None,
 ) -> str:
     """
     Get the full content of a note by its ID.
@@ -1400,8 +1401,20 @@ async def view_note(
         # Keep the version read by this tool run out of the model-facing interface.
         if not hasattr(__request__.state, 'note_page_revisions'):
             __request__.state.note_page_revisions = {}
+        # Mirror the read versions into the run metadata so the approval pause
+        # can bind them server-side and restore them after the resume boundary.
+        note_read_store = None
+        if isinstance(__metadata__, dict):
+            chat_context = __metadata__.get('chat_context')
+            if not isinstance(chat_context, dict):
+                chat_context = {}
+                __metadata__['chat_context'] = chat_context
+            note_read_store = chat_context.setdefault('note_page_revisions', {})
         for read_page in [page] if page else note.data['pages']:
-            __request__.state.note_page_revisions[(user_id, note.id, read_page['id'])] = read_page.get('revision', 0)
+            revision = read_page.get('revision', 0)
+            __request__.state.note_page_revisions[(user_id, note.id, read_page['id'])] = revision
+            if isinstance(note_read_store, dict):
+                note_read_store[f'{user_id}\x1f{note.id}\x1f{read_page["id"]}'] = revision
 
         return JSONCodec.dumps(
             {
