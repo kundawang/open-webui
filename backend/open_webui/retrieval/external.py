@@ -583,12 +583,124 @@ async def list_virtual_knowledge(user_id: Optional[str] = None, query: Optional[
     return knowledge
 
 
+# Rerank stage statuses returned in the ``rerank`` field of the retrieval result.
+RERANK_STATUS_RERANKED = 'reranked'
+RERANK_STATUS_DISABLED = 'disabled'
+RERANK_STATUS_FALLBACK = 'fallback'
+RERANK_STATUS_NO_CANDIDATES = 'no_candidates'
+RERANK_STATUS_RETRIEVAL_FAILED = 'retrieval_failed'
+
+# Explicit fallback reasons (never reported as a zero-hit result).
+RERANK_REASON_TIMEOUT = 'reranker_timeout'
+RERANK_REASON_ERROR = 'reranker_error'
+RERANK_REASON_NO_SCORES = 'reranker_no_scores'
+
+# Defaults mirror ``RAG_TOP_K_RERANKER`` / ``RAG_RELEVANCE_THRESHOLD`` in config.py.
+DEFAULT_K_RERANKER = 10
+DEFAULT_RELEVANCE_THRESHOLD = 0.0
+
+
+def _merge_by_rank(query_chunks: list[list[dict]]) -> list[dict]:
+    """Merge per-query hits by interleaving ranks (the legacy vector order).
+
+    Score directions and scales differ across providers and metrics, so rank
+    interleaving keeps each query's vector order meaningful instead of sorting
+    incomparable distances. Duplicate contents keep their first (best-rank)
+    occurrence.
+    """
+    merged: list[dict] = []
+    seen_contents: set[str] = set()
+    for chunks_at_rank in zip_longest(*query_chunks):
+        for chunk in chunks_at_rank:
+            if chunk and chunk['content'] not in seen_contents:
+                seen_contents.add(chunk['content'])
+                merged.append(chunk)
+    return merged
+
+
+def _merge_scored_chunks(query_scored: list[list[dict]]) -> list[dict]:
+    """Fuse per-query reranked chunks onto the shared reranker score scale.
+
+    Mirrors ``merge_and_sort_query_results``: duplicate contents keep the
+    occurrence with the better (higher) score; the result is sorted by score
+    descending, with first-seen order as the stable tie-break.
+    """
+    combined: dict[str, dict] = {}
+    order: list[str] = []
+    for chunks in query_scored:
+        for chunk in chunks:
+            content = chunk['content']
+            score = chunk['distance']
+            if content not in combined:
+                combined[content] = chunk
+                order.append(content)
+            elif score > (combined[content].get('distance') or float('-inf')):
+                combined[content] = chunk
+    return sorted((combined[content] for content in order), key=lambda chunk: chunk['distance'], reverse=True)
+
+
+async def _rerank_query_chunks(
+    query: str,
+    chunks: list[dict],
+    embedding_function,
+    reranking_function,
+    k_reranker: int,
+    relevance_threshold: float,
+) -> tuple[Optional[list[dict]], Optional[str]]:
+    """Send one query's candidates through the shared ``RerankCompressor`` chain.
+
+    This is the same rerank chain built-in collections use (admin-configured
+    ``RERANKING_FUNCTION`` via ``app.state``). Returns ``(scored_chunks, None)``
+    on success or ``(None, reason)`` when the rerank service times out, raises,
+    or returns no usable scores. The caller decides the explicit fallback.
+    """
+    if not chunks:
+        return [], None
+
+    # Lazy import: open_webui.retrieval.utils imports this module at package load.
+    from langchain_core.documents import Document
+
+    from open_webui.retrieval.utils import RerankCompressor
+
+    compressor = RerankCompressor(
+        embedding_function=embedding_function,
+        top_n=k_reranker,
+        reranking_function=reranking_function,
+        r_score=relevance_threshold or 0.0,
+    )
+    documents = [Document(page_content=chunk['content'], metadata=chunk['metadata']) for chunk in chunks]
+
+    try:
+        compressed = await compressor.acompress_documents(documents, query)
+    except TimeoutError:
+        return None, RERANK_REASON_TIMEOUT
+    except Exception as exc:  # noqa: BLE001 - any rerank failure must trigger the fallback strategy
+        reason = RERANK_REASON_TIMEOUT if 'timeout' in type(exc).__name__.lower() else RERANK_REASON_ERROR
+        log.warning('External knowledge rerank failed for query %r: %s: %s', query, type(exc).__name__, exc)
+        return None, reason
+
+    scored: list[dict] = []
+    for doc in compressed:
+        score = (doc.metadata or {}).get('score')
+        # ExternalReranker.predict swallows transport errors and returns None;
+        # RerankCompressor then hands back the unscored originals. Never sort
+        # on missing/non-numeric scores (that used to raise TypeError and drop
+        # the whole external result into a false zero-hit).
+        if not isinstance(score, (int, float)) or isinstance(score, bool):
+            return None, RERANK_REASON_NO_SCORES
+        scored.append({'content': doc.page_content, 'metadata': doc.metadata, 'distance': float(score)})
+    return scored, None
+
+
 async def retrieve_external_knowledge(
     request,
     knowledge: KnowledgeModel,
     queries: list[str],
     count: int,
     user=None,
+    reranking_function=None,
+    k_reranker: Optional[int] = None,
+    relevance_threshold: Optional[float] = None,
 ) -> dict:
     external = (knowledge.meta or {}).get('external', {})
     connection_id = external.get('connection_id')
@@ -599,7 +711,17 @@ async def retrieve_external_knowledge(
     if not connection:
         raise RuntimeError('External knowledge connection not found')
 
-    return await retrieve_external_knowledge_for_connection(request, knowledge, connection, queries, count, user=user)
+    return await retrieve_external_knowledge_for_connection(
+        request,
+        knowledge,
+        connection,
+        queries,
+        count,
+        user=user,
+        reranking_function=reranking_function,
+        k_reranker=k_reranker,
+        relevance_threshold=relevance_threshold,
+    )
 
 
 async def retrieve_external_knowledge_for_connection(
@@ -609,13 +731,15 @@ async def retrieve_external_knowledge_for_connection(
     queries: list[str],
     count: int,
     user=None,
+    reranking_function=None,
+    k_reranker: Optional[int] = None,
+    relevance_threshold: Optional[float] = None,
 ) -> dict:
     auth_config = connection.get('auth_config') or {}
     if not connection.get('enabled', True):
         raise RuntimeError('External knowledge connection is disabled')
 
     started_at = time.monotonic()
-    chunks = []
     provider = (connection.get('provider') or '').lower()
 
     retrieve = {
@@ -627,32 +751,143 @@ async def retrieve_external_knowledge_for_connection(
     if not retrieve:
         raise RuntimeError(f'Unsupported external knowledge provider: {connection.get("provider")}')
 
+    queries = [query for query in (queries or []) if query]
     embedding_function = getattr(request.app.state, 'EMBEDDING_FUNCTION', None)
-    query_chunks = await asyncio.gather(
-        *(retrieve(connection, auth_config, knowledge, query, count, embedding_function) for query in queries)
+
+    # Multi-query candidate fan-out. One query/source failure must not discard
+    # the candidates the other queries found; failures are logged per query.
+    query_results = await asyncio.gather(
+        *(retrieve(connection, auth_config, knowledge, query, count, embedding_function) for query in queries),
+        return_exceptions=True,
     )
+    query_chunks: list[list[dict]] = []
+    retrieval_errors: list[BaseException] = []
+    for query, result in zip(queries, query_results):
+        if isinstance(result, BaseException):
+            retrieval_errors.append(result)
+            log.warning('External knowledge query %r against %s failed: %s', query, connection.get('id'), result)
+            query_chunks.append([])
+        else:
+            query_chunks.append(result or [])
 
-    # Score direction differs per provider and metric, so merge by rank
-    seen_contents = set()
-    for chunks_at_rank in zip_longest(*query_chunks):
-        for chunk in chunks_at_rank:
-            if chunk and chunk['content'] not in seen_contents:
-                seen_contents.add(chunk['content'])
-                chunks.append(chunk)
+    candidate_count = sum(len(chunks) for chunks in query_chunks)
 
-    chunks = chunks[:count]
+    # Resolve the shared rerank chain. An explicit callable (the chat pipeline
+    # passes the per-user bound lambda from get_sources_from_items) wins;
+    # otherwise fall back to the admin-configured app-wide reranker, which is
+    # the same RERANKING_FUNCTION the built-in knowledge chain uses.
+    reranker = reranking_function
+    if reranker is None:
+        app_reranker = getattr(request.app.state, 'RERANKING_FUNCTION', None)
+        if app_reranker is not None:
+            reranker = lambda query, documents: app_reranker(query, documents, user=user)
+
+    # Explicit opt-out (connection config or knowledge meta) keeps the legacy
+    # rank order even while an app-wide reranker is configured.
+    external_meta = (knowledge.meta or {}).get('external', {}) or {}
+    if (connection.get('config') or {}).get('rerank') is False or external_meta.get('rerank') is False:
+        reranker = None
+
+    if reranker is not None and (k_reranker is None or relevance_threshold is None):
+        try:
+            rag_config = await Config.get_many('rag.top_k_reranker', 'rag.relevance_threshold')
+        except Exception as exc:  # pragma: no cover - config store unavailable
+            log.warning('Unable to read RAG rerank configuration, using defaults: %s', exc)
+            rag_config = {}
+        if k_reranker is None:
+            k_reranker = int(rag_config.get('rag.top_k_reranker') or DEFAULT_K_RERANKER)
+        if relevance_threshold is None:
+            relevance_threshold = float(rag_config.get('rag.relevance_threshold') or DEFAULT_RELEVANCE_THRESHOLD)
+    k_reranker = int(k_reranker or DEFAULT_K_RERANKER)
+    relevance_threshold = float(relevance_threshold or DEFAULT_RELEVANCE_THRESHOLD)
+
+    rerank_info: dict[str, Any] = {
+        'enabled': reranker is not None,
+        'status': RERANK_STATUS_DISABLED,
+        'reason': None,
+        'queries': len(queries),
+        'candidate_count': candidate_count,
+        'returned_count': 0,
+    }
+
+    if candidate_count == 0:
+        # No candidates is an explicit result. When every query also failed at
+        # the source, label it retrieval_failed so an outage is never conflated
+        # with a genuine zero-hit search.
+        chunks: list[dict] = []
+        if retrieval_errors:
+            rerank_info['status'] = RERANK_STATUS_RETRIEVAL_FAILED
+            rerank_info['reason'] = type(retrieval_errors[0]).__name__
+        else:
+            rerank_info['status'] = RERANK_STATUS_NO_CANDIDATES
+    elif reranker is None:
+        # Reranking not enabled for this retrieval: preserve the original
+        # first-query-dominated rank merge and its truncation exactly.
+        chunks = _merge_by_rank(query_chunks)[:count]
+        rerank_info['status'] = RERANK_STATUS_DISABLED
+        rerank_info['returned_count'] = len(chunks)
+    else:
+        rerank_results = await asyncio.gather(
+            *(
+                _rerank_query_chunks(
+                    query,
+                    chunks,
+                    embedding_function,
+                    reranker,
+                    k_reranker,
+                    relevance_threshold,
+                )
+                for query, chunks in zip(queries, query_chunks)
+            )
+        )
+
+        scored_groups: list[list[dict]] = []
+        failure_reason: Optional[str] = None
+        for scored, reason in rerank_results:
+            if reason is not None:
+                failure_reason = reason
+                break
+            scored_groups.append(scored or [])
+
+        if failure_reason is not None:
+            # Explicit degradation strategy: the rerank chain timed out or
+            # returned unusable scores. Return the deterministic rank order of
+            # the full candidate pool (deduped, total-count truncated) so a
+            # rerank outage is never misreported as zero retrieved hits.
+            log.warning(
+                'External knowledge rerank unavailable (%s); falling back to vector rank order '
+                'knowledge_id=%s connection_id=%s',
+                failure_reason,
+                knowledge.id,
+                connection.get('id'),
+            )
+            chunks = _merge_by_rank(query_chunks)[:count]
+            rerank_info['status'] = RERANK_STATUS_FALLBACK
+            rerank_info['reason'] = failure_reason
+            rerank_info['returned_count'] = len(chunks)
+        else:
+            # Reranker scores share one scale across queries: fuse, dedup on
+            # the best score, then truncate by the requested total count.
+            chunks = _merge_scored_chunks(scored_groups)[:count]
+            rerank_info['status'] = RERANK_STATUS_RERANKED
+            rerank_info['returned_count'] = len(chunks)
+
     log.info(
-        'external_knowledge_retrieval knowledge_id=%s connection_id=%s provider=%s user_id=%s latency_ms=%s result_count=%s',
+        'external_knowledge_retrieval knowledge_id=%s connection_id=%s provider=%s user_id=%s latency_ms=%s '
+        'result_count=%s rerank_status=%s rerank_reason=%s',
         knowledge.id,
         connection.get('id'),
         connection.get('provider'),
         getattr(user, 'id', None),
         round((time.monotonic() - started_at) * 1000),
         len(chunks),
+        rerank_info['status'],
+        rerank_info.get('reason'),
     )
 
     return {
         'documents': [[chunk['content'] for chunk in chunks]],
         'metadatas': [[chunk['metadata'] for chunk in chunks]],
         'distances': [[chunk['distance'] for chunk in chunks]],
+        'rerank': rerank_info,
     }

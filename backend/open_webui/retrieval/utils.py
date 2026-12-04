@@ -1627,12 +1627,18 @@ async def get_sources_from_items(
                 or ('collection', item.get('id')) in folder_items
             ):
                 if (knowledge_base.meta or {}).get('source') == 'external':
+                    # External multi-query candidates join the same rerank
+                    # chain as built-in collections (the callable and cutoffs
+                    # the chat pipeline already resolved).
                     query_result = await retrieve_external_knowledge(
                         request,
                         knowledge_base,
                         queries=queries,
                         count=k,
                         user=user,
+                        reranking_function=reranking_function,
+                        k_reranker=k_reranker,
+                        relevance_threshold=r,
                     )
                     extracted_collections.append(knowledge_base.id)
 

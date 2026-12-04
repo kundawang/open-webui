@@ -873,6 +873,10 @@ async def _get_external_source_test_result(
         'documents': result.get('documents', [[]])[0],
         'metadatas': result.get('metadatas', [[]])[0],
         'distances': result.get('distances', [[]])[0],
+        # Exposes the explicit rerank strategy (reranked / disabled / fallback /
+        # no_candidates) so a reranker outage is visible instead of looking like
+        # a successful empty search.
+        'rerank': result.get('rerank'),
     }
 
 
