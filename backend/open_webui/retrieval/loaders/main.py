@@ -27,7 +27,11 @@ from open_webui.retrieval.loaders.local import (
     UnstructuredLoader,
 )
 from open_webui.retrieval.loaders.mineru import MinerULoader
-from open_webui.retrieval.loaders.mistral import MistralLoader
+from open_webui.retrieval.loaders.mistral import (
+    MISTRAL_OCR_SUPPORTED_EXTENSIONS,
+    MISTRAL_OCR_SUPPORTED_MIME_TYPES,
+    MistralLoader,
+)
 from open_webui.retrieval.loaders.paddleocr_vl import PADDLEOCR_VL_SUPPORTED_EXTENSIONS, PaddleOCRVLLoader
 from open_webui.retrieval.loaders.pdf import PDFLoader
 from open_webui.utils.headers import get_user_groups_for_custom_headers
@@ -688,8 +692,23 @@ class Loader:
         elif (
             self.engine == 'mistral_ocr'
             and self.config['rag.mistral_ocr_api_key'] != ''
-            and file_ext in ['pdf']  # Mistral OCR currently only supports PDF and images
+            and (
+                file_ext in MISTRAL_OCR_SUPPORTED_EXTENSIONS
+                or (file_content_type or '') in MISTRAL_OCR_SUPPORTED_MIME_TYPES
+            )
         ):
+            # PDF keeps the document_url path; PNG/JPEG screenshots are sent as
+            # image_url with the MIME sniffed from the file contents inside
+            # MistralLoader. Unknown/disguised content raises there and the
+            # file is marked failed instead of falling through to a text loader.
+            mistral_max_size_bytes = None
+            try:
+                configured_max_size = self.config.get('rag.file.max_size')
+                if configured_max_size:
+                    mistral_max_size_bytes = int(configured_max_size) * 1024 * 1024
+            except (TypeError, ValueError):
+                mistral_max_size_bytes = None
+
             loader = MistralLoader(
                 base_url=self.config['rag.mistral_ocr_api_base_url'],
                 api_key=self.config['rag.mistral_ocr_api_key'],
@@ -697,6 +716,8 @@ class Loader:
                 use_base64=self.config['rag.mistral_ocr_use_base64'],
                 params=self.config['rag.mistral_ocr_params'],
                 user=self.user,
+                mime_type=file_content_type,
+                max_file_size_bytes=mistral_max_size_bytes,
             )
         elif (
             self.engine == 'paddleocr_vl'
