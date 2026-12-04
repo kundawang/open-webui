@@ -4,7 +4,6 @@ import asyncio
 import logging
 import re
 import time
-from pathlib import Path
 from typing import Literal, Optional
 
 import aiohttp
@@ -20,9 +19,10 @@ from open_webui.env import (
 from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
+from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
-from open_webui.models.oauth_sessions import OAuthSessions
+from open_webui.models.mcp_app_trust import KIND_ONCE, KIND_TRUST, MCPAppTrustGrants, to_snapshot
 from open_webui.models.tool_history import ToolHistories, tool_diff
 from open_webui.models.tools import (
     ToolAccessResponse,
@@ -40,7 +40,9 @@ from open_webui.utils.access_control import (
     validate_access_grants,
 )
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.mcp.apps import app_csp, ui_resource_uri, verify_app_binding
+from open_webui.utils.mcp import app_trust as app_trust_policy
 from open_webui.utils.mcp.client import tool_visible_to
 from open_webui.utils.misc import is_string_allowed
 from open_webui.utils.oauth import get_system_oauth_token
@@ -295,6 +297,12 @@ class MCPAppRPCForm(BaseModel):
     binding: str = Field(min_length=64, max_length=64, pattern='^[a-f0-9]{64}$')
     method: Literal['tools/call', 'resources/read', 'resources/list', 'ui/resource']
     params: dict
+    # Trust-scope context supplied by the Open WebUI frontend (the App card in
+    # the current chat). Never trusted on its own: every value is re-checked
+    # against the authenticated user, the HMAC binding and the stored grant.
+    chat_id: Optional[str] = Field(default=None, max_length=256)
+    instance_id: Optional[str] = Field(default=None, max_length=128, pattern='^[A-Za-z0-9_-]{8,128}$')
+    approval_id: Optional[str] = Field(default=None, max_length=64)
 
     @model_validator(mode='after')
     def validate_params(self):
@@ -322,43 +330,222 @@ class MCPAppRPCForm(BaseModel):
         return self
 
 
-@router.post('/id/{id}/mcp/app/rpc')
-async def mcp_app_rpc(request: Request, id: str, form_data: MCPAppRPCForm, user=Depends(get_verified_user)):
-    server_id = id.removeprefix('server:mcp:')
-    if not id.startswith('server:mcp:') or not verify_app_binding(server_id, form_data.tool_name, form_data.binding):
+class MCPAppScopeForm(BaseModel):
+    """Common identity descriptors for the trust/authorization endpoints."""
+
+    model_config = ConfigDict(extra='forbid')
+    tool_name: str = Field(min_length=1, max_length=200)  # the app-rendering tool (binding subject)
+    binding: str = Field(min_length=64, max_length=64, pattern='^[a-f0-9]{64}$')
+    # Empty only for embedded views without a chat store id; the random
+    # instance_id still scopes the grant to one rendered App card.
+    chat_id: str = Field(default='', max_length=256)
+    instance_id: str = Field(min_length=8, max_length=128, pattern='^[A-Za-z0-9_-]{8,128}$')
+    call_name: str = Field(min_length=1, max_length=200)  # the tool the app wants to invoke
+    arguments: dict = Field(default_factory=dict)
+
+
+class MCPAppTrustForm(MCPAppScopeForm):
+    ttl_seconds: int = Field(default=app_trust_policy.DEFAULT_TRUST_TTL_SECONDS, ge=60, le=1800)
+
+
+class MCPAppRevokeForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    tool_name: str = Field(min_length=1, max_length=200)
+    binding: str = Field(min_length=64, max_length=64, pattern='^[a-f0-9]{64}$')
+    chat_id: str = Field(default='', max_length=256)
+    instance_id: str = Field(min_length=8, max_length=128, pattern='^[A-Za-z0-9_-]{8,128}$')
+
+
+class MCPAppReadonlyPolicyForm(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    # {server_id: [tool_name, ...]} — operator-verified read-only tools.
+    policy: dict[str, list[str]] = Field(default_factory=dict)
+
+
+def _app_server_id(id: str) -> str | None:
+    if id.startswith('server:mcp:'):
+        return id.removeprefix('server:mcp:')
+    return None
+
+
+async def _verify_app_chat(user, chat_id: str | None) -> None:
+    """Bind a trust scope to a chat the authenticated user actually owns.
+
+    Temporary/channel-prefixed ids are client-scoped sessions without a chat
+    row; they are still matched exactly by the grant scope. Saved chat ids must
+    resolve to a chat owned by the caller (or the caller is an admin).
+    """
+    if not chat_id or not is_saved_chat_id(chat_id):
+        return
+    chat = await Chats.get_chat_by_id_and_user_id(chat_id, user.id)
+    if chat is None and getattr(user, 'role', 'user') != 'admin':
+        raise HTTPException(status_code=403, detail='Chat is not accessible to this user')
+
+
+async def _load_app_call_context(request: Request, server_id: str, user, app_tool_name: str, binding: str):
+    """Connect to the MCP server and resolve the app tool + target visibility.
+
+    Returns ``(client, origin)``; the caller owns ``client.disconnect()``.
+    Raises the same HTTP errors as the app RPC endpoint.
+    """
+    if not verify_app_binding(server_id, app_tool_name, binding):
         raise HTTPException(status_code=403, detail='Invalid app binding. Run the tool again.')
+    async with asyncio.timeout(60):
+        connection = await connect_mcp_server(request, server_id, user, {})
+        if connection is None:
+            raise HTTPException(status_code=404, detail='Tool not found')
+        client, _ = connection
+        try:
+            origin = client.tool_definitions.get(app_tool_name)
+            if not origin or not ui_resource_uri(origin) or not tool_visible_to(origin, 'model'):
+                await client.disconnect()
+                raise HTTPException(status_code=403, detail='App tool is unavailable')
+            return client, origin
+        except HTTPException:
+            await client.disconnect()
+            raise
+        except Exception:
+            await client.disconnect()
+            raise
+
+
+async def _readonly_policy_and_connection(server_id: str):
+    """Load the operator read-only allowlist and the matching connection config."""
+    policy_raw = await Config.get(app_trust_policy.READONLY_POLICY_CONFIG_KEY, {})
+    connection = None
+    for server_connection in await Config.get('tool_server.connections', []):
+        if (
+            server_connection.get('type', '') == 'mcp'
+            and (server_connection.get('info') or {}).get('id') == server_id
+        ):
+            connection = server_connection
+            break
+    return policy_raw, connection
+
+
+async def _authorize_app_call(
+    *,
+    user,
+    server_id: str,
+    app_tool_name: str,
+    binding: str,
+    chat_id: str | None,
+    instance_id: str | None,
+    call_name: str,
+    arguments: dict,
+    target: dict,
+    db: AsyncSession,
+    approval_id: str | None = None,
+) -> tuple[app_trust_policy.Decision, app_trust_policy.ReadonlyClassification]:
+    """Server-side per-call re-validation of session/identity/scope/grant.
+
+    Returns the policy decision and the server-verified read-only classification
+    of the target tool. Does not execute the tool.
+    """
+    await _verify_app_chat(user, chat_id)
+    policy_raw, connection = await _readonly_policy_and_connection(server_id)
+    classification = app_trust_policy.classify_readonly(server_id, call_name, policy_raw, connection)
+
+    scope = app_trust_policy.CallScope.build(
+        user_id=user.id,
+        chat_id=chat_id,
+        instance_id=instance_id,
+        server_id=server_id,
+        app_tool_name=app_tool_name,
+        binding=binding,
+        tool_name=call_name,
+        arguments=arguments,
+        tool_definition=target,
+    )
+
+    if approval_id:
+        approval = await MCPAppTrustGrants.get_by_id(approval_id, user.id, db=db)
+        if approval is None or approval.kind != KIND_ONCE:
+            return (
+                app_trust_policy.Decision(
+                    app_trust_policy.DECISION_CONFIRM, app_trust_policy.REASON_NO_GRANT, approval_id
+                ),
+                classification,
+            )
+        decision = app_trust_policy.evaluate_scope(scope, [to_snapshot(approval)])
+        if decision.allowed:
+            await MCPAppTrustGrants.mark_used(approval.id, db=db)
+        return decision, classification
+
+    rows = await MCPAppTrustGrants.list_for_user(user.id, db=db)
+    decision = app_trust_policy.evaluate_scope(scope, [to_snapshot(row) for row in rows])
+    if decision.allowed and decision.reason == app_trust_policy.REASON_TRUSTED and decision.grant_id:
+        # Best-effort usage timestamp; fingerprint/scope checks above are authoritative.
+        await MCPAppTrustGrants.mark_used(decision.grant_id, db=db)
+    return decision, classification
+
+
+@router.post('/id/{id}/mcp/app/rpc')
+async def mcp_app_rpc(
+    request: Request,
+    id: str,
+    form_data: MCPAppRPCForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    server_id = _app_server_id(id)
+    if server_id is None:
+        raise HTTPException(status_code=404, detail='Tool not found')
     params = form_data.params
 
     try:
-        async with asyncio.timeout(60):
-            connection = await connect_mcp_server(request, server_id, user, {})
-            if connection is None:
-                raise HTTPException(status_code=404, detail='Tool not found')
-            client, _ = connection
-            try:
-                origin = client.tool_definitions.get(form_data.tool_name)
-                if not origin or not ui_resource_uri(origin) or not tool_visible_to(origin, 'model'):
-                    raise HTTPException(status_code=403, detail='App tool is unavailable')
-                if form_data.method == 'ui/resource':
-                    document, ui = await client.read_ui_resource(ui_resource_uri(origin))
-                    return {
-                        'html': document,
-                        'ui': ui,
-                        'tool': origin,
-                        'csp': app_csp(ui),
-                        'additional_csp': IFRAME_CSP,
-                    }
-                if form_data.method == 'tools/call':
-                    target = client.tool_definitions.get(params['name'])
-                    if not target or not tool_visible_to(target, 'app'):
-                        raise HTTPException(status_code=403, detail='Tool is unavailable to this app')
-                    return await client.call_tool_raw(params['name'], params.get('arguments', {}))
-                if form_data.method == 'resources/read':
-                    return await client.read_resource(params['uri'])
-                result = await client.client.list_resources(cursor=params.get('cursor'))
-                return result.model_dump(mode='json', by_alias=True, exclude_none=True)
-            finally:
-                await client.disconnect()
+        client, origin = await _load_app_call_context(
+            request, server_id, user, form_data.tool_name, form_data.binding
+        )
+        try:
+            if form_data.method == 'ui/resource':
+                document, ui = await client.read_ui_resource(ui_resource_uri(origin))
+                return {
+                    'html': document,
+                    'ui': ui,
+                    'tool': origin,
+                    'csp': app_csp(ui),
+                    'additional_csp': IFRAME_CSP,
+                }
+            if form_data.method == 'tools/call':
+                target = client.tool_definitions.get(params['name'])
+                if not target or not tool_visible_to(target, 'app'):
+                    raise HTTPException(status_code=403, detail='Tool is unavailable to this app')
+                # The frontend gate asks /authorize first; the RPC endpoint is the
+                # authoritative enforcer and re-checks every credential here.
+                if form_data.chat_id and form_data.instance_id:
+                    decision, classification = await _authorize_app_call(
+                        user=user,
+                        server_id=server_id,
+                        app_tool_name=form_data.tool_name,
+                        binding=form_data.binding,
+                        chat_id=form_data.chat_id,
+                        instance_id=form_data.instance_id,
+                        call_name=params['name'],
+                        arguments=params.get('arguments', {}),
+                        target=target,
+                        db=db,
+                        approval_id=form_data.approval_id,
+                    )
+                    if not decision.allowed:
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                'code': 'app_confirmation_required',
+                                'reason': decision.reason,
+                                'readonly': classification.verified,
+                                'readonly_source': classification.source,
+                                'trust_available': classification.trust_available,
+                                'ttl_options': list(app_trust_policy.TRUST_TTL_CHOICES),
+                            },
+                        )
+                return await client.call_tool_raw(params['name'], params.get('arguments', {}))
+            if form_data.method == 'resources/read':
+                return await client.read_resource(params['uri'])
+            result = await client.client.list_resources(cursor=params.get('cursor'))
+            return result.model_dump(mode='json', by_alias=True, exclude_none=True)
+        finally:
+            await client.disconnect()
     except HTTPException:
         raise
     except TimeoutError:
@@ -366,6 +553,300 @@ async def mcp_app_rpc(request: Request, id: str, form_data: MCPAppRPCForm, user=
     except Exception as error:
         log.warning('MCP app request failed: %s', type(error).__name__)
         raise HTTPException(status_code=502, detail='MCP app request failed')
+
+
+@router.post('/id/{id}/mcp/app/authorize')
+async def mcp_app_authorize(
+    request: Request,
+    id: str,
+    form_data: MCPAppScopeForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Return the server-side confirmation/allow decision for one App call.
+
+    The frontend uses this to decide whether to show the confirmation dialog;
+    the RPC endpoint repeats the same check before executing.
+    """
+    server_id = _app_server_id(id)
+    if server_id is None:
+        raise HTTPException(status_code=404, detail='Tool not found')
+    try:
+        client, _origin = await _load_app_call_context(
+            request, server_id, user, form_data.tool_name, form_data.binding
+        )
+        try:
+            target = client.tool_definitions.get(form_data.call_name)
+            if not target or not tool_visible_to(target, 'app'):
+                raise HTTPException(status_code=403, detail='Tool is unavailable to this app')
+            decision, classification = await _authorize_app_call(
+                user=user,
+                server_id=server_id,
+                app_tool_name=form_data.tool_name,
+                binding=form_data.binding,
+                chat_id=form_data.chat_id,
+                instance_id=form_data.instance_id,
+                call_name=form_data.call_name,
+                arguments=form_data.arguments,
+                target=target,
+                db=db,
+            )
+            return {
+                'decision': decision.action,
+                'reason': decision.reason,
+                'grant_id': decision.grant_id,
+                'readonly': classification.verified,
+                'readonly_source': classification.source,
+                'trust_available': classification.trust_available,
+                'ttl_options': list(app_trust_policy.TRUST_TTL_CHOICES),
+                'tool': {'name': form_data.call_name, 'description': target.get('description', '')},
+            }
+        finally:
+            await client.disconnect()
+    except HTTPException:
+        raise
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail='MCP app authorization timed out')
+    except Exception as error:
+        log.warning('MCP app authorize failed: %s', type(error).__name__)
+        raise HTTPException(status_code=502, detail='MCP app authorization failed')
+
+
+@router.post('/id/{id}/mcp/app/trust')
+async def mcp_app_grant_trust(
+    request: Request,
+    id: str,
+    form_data: MCPAppTrustForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Create a short-lived standing trust grant for one verified read-only tool.
+
+    The read-only verdict is made here from server-side policy only; an MCP
+    server claiming ``readOnlyHint`` on a write tool cannot obtain a grant.
+    """
+    server_id = _app_server_id(id)
+    if server_id is None:
+        raise HTTPException(status_code=404, detail='Tool not found')
+    try:
+        ttl = app_trust_policy.validate_trust_ttl(form_data.ttl_seconds)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+    try:
+        client, _origin = await _load_app_call_context(
+            request, server_id, user, form_data.tool_name, form_data.binding
+        )
+        try:
+            target = client.tool_definitions.get(form_data.call_name)
+            if not target or not tool_visible_to(target, 'app'):
+                raise HTTPException(status_code=403, detail='Tool is unavailable to this app')
+            await _verify_app_chat(user, form_data.chat_id)
+            policy_raw, connection = await _readonly_policy_and_connection(server_id)
+            classification = app_trust_policy.classify_readonly(
+                server_id, form_data.call_name, policy_raw, connection
+            )
+            if not classification.verified:
+                # Never create standing trust for a tool Open WebUI has not
+                # independently verified as read-only. MCP self-metadata is ignored.
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        'code': 'app_tool_not_readonly',
+                        'reason': app_trust_policy.REASON_NOT_READONLY,
+                        'message': (
+                            'This tool is not on the server-verified read-only list; '
+                            'it must be confirmed every time.'
+                        ),
+                    },
+                )
+            scope = app_trust_policy.CallScope.build(
+                user_id=user.id,
+                chat_id=form_data.chat_id,
+                instance_id=form_data.instance_id,
+                server_id=server_id,
+                app_tool_name=form_data.tool_name,
+                binding=form_data.binding,
+                tool_name=form_data.call_name,
+                arguments=form_data.arguments,
+                tool_definition=target,
+            )
+            grant = await MCPAppTrustGrants.create_grant(
+                user_id=user.id,
+                chat_id=form_data.chat_id,
+                instance_id=form_data.instance_id,
+                server_id=server_id,
+                app_tool_name=form_data.tool_name,
+                binding=form_data.binding,
+                tool_name=form_data.call_name,
+                args_fingerprint=scope.arguments_fingerprint,
+                tool_fingerprint=scope.tool_fingerprint,
+                ttl_seconds=ttl,
+                readonly_source=classification.source or 'server_policy',
+                kind=KIND_TRUST,
+                db=db,
+            )
+            return {'grant': grant.model_dump(), 'decision': app_trust_policy.DECISION_ALLOW}
+        finally:
+            await client.disconnect()
+    except HTTPException:
+        raise
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail='MCP app trust request timed out')
+    except Exception as error:
+        log.warning('MCP app trust grant failed: %s', type(error).__name__)
+        raise HTTPException(status_code=502, detail='MCP app trust request failed')
+
+
+@router.post('/id/{id}/mcp/app/confirm')
+async def mcp_app_confirm_once(
+    request: Request,
+    id: str,
+    form_data: MCPAppScopeForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Record the user's one-time "Allow once" decision for an exact call."""
+    server_id = _app_server_id(id)
+    if server_id is None:
+        raise HTTPException(status_code=404, detail='Tool not found')
+    try:
+        client, _origin = await _load_app_call_context(
+            request, server_id, user, form_data.tool_name, form_data.binding
+        )
+        try:
+            target = client.tool_definitions.get(form_data.call_name)
+            if not target or not tool_visible_to(target, 'app'):
+                raise HTTPException(status_code=403, detail='Tool is unavailable to this app')
+            await _verify_app_chat(user, form_data.chat_id)
+            scope = app_trust_policy.CallScope.build(
+                user_id=user.id,
+                chat_id=form_data.chat_id,
+                instance_id=form_data.instance_id,
+                server_id=server_id,
+                app_tool_name=form_data.tool_name,
+                binding=form_data.binding,
+                tool_name=form_data.call_name,
+                arguments=form_data.arguments,
+                tool_definition=target,
+            )
+            approval = await MCPAppTrustGrants.create_grant(
+                user_id=user.id,
+                chat_id=form_data.chat_id,
+                instance_id=form_data.instance_id,
+                server_id=server_id,
+                app_tool_name=form_data.tool_name,
+                binding=form_data.binding,
+                tool_name=form_data.call_name,
+                args_fingerprint=scope.arguments_fingerprint,
+                tool_fingerprint=scope.tool_fingerprint,
+                ttl_seconds=app_trust_policy.ONCE_APPROVAL_TTL_SECONDS,
+                readonly_source='',
+                kind=KIND_ONCE,
+                db=db,
+            )
+            return {'approval_id': approval.id, 'expires_at': approval.expires_at}
+        finally:
+            await client.disconnect()
+    except HTTPException:
+        raise
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail='MCP app confirmation timed out')
+    except Exception as error:
+        log.warning('MCP app confirm failed: %s', type(error).__name__)
+        raise HTTPException(status_code=502, detail='MCP app confirmation failed')
+
+
+@router.get('/id/{id}/mcp/app/trust')
+async def mcp_app_list_trust(
+    id: str,
+    chat_id: str,
+    instance_id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """List active trust grants for one App instance (powers the Revoke UI)."""
+    server_id = _app_server_id(id)
+    if server_id is None:
+        raise HTTPException(status_code=404, detail='Tool not found')
+    grants = await MCPAppTrustGrants.list_for_instance(user.id, chat_id, instance_id, db=db)
+    return {'grants': [grant.model_dump() for grant in grants if grant.server_id == server_id]}
+
+
+@router.delete('/id/{id}/mcp/app/trust/{grant_id}')
+async def mcp_app_revoke_trust(
+    id: str,
+    grant_id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Revoke a single grant immediately; the next call returns to confirmation."""
+    server_id = _app_server_id(id)
+    if server_id is None:
+        raise HTTPException(status_code=404, detail='Tool not found')
+    grant = await MCPAppTrustGrants.get_by_id(grant_id, user.id, db=db)
+    if grant is None or grant.server_id != server_id:
+        raise HTTPException(status_code=404, detail='Trust grant not found')
+    await MCPAppTrustGrants.revoke_by_id(grant_id, user.id, db=db)
+    return {'revoked': True, 'grant_id': grant_id}
+
+
+@router.post('/id/{id}/mcp/app/trust/revoke')
+async def mcp_app_revoke_instance_trust(
+    id: str,
+    form_data: MCPAppRevokeForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Revoke all grants for the current App instance (the user's Revoke action)."""
+    server_id = _app_server_id(id)
+    if server_id is None:
+        raise HTTPException(status_code=404, detail='Tool not found')
+    if not verify_app_binding(server_id, form_data.tool_name, form_data.binding):
+        raise HTTPException(status_code=403, detail='Invalid app binding. Run the tool again.')
+    count = await MCPAppTrustGrants.revoke_instance(
+        user.id, form_data.chat_id, form_data.instance_id, db=db
+    )
+    return {'revoked': True, 'revoked_count': count}
+
+
+@router.get('/mcp/app/readonly-policy')
+async def get_mcp_app_readonly_policy(user=Depends(get_admin_user)):
+    """Admin-only: the server-verified read-only tool allowlist per MCP server."""
+    policy = await Config.get(app_trust_policy.READONLY_POLICY_CONFIG_KEY, {})
+    connections = []
+    for connection in await Config.get('tool_server.connections', []):
+        if connection.get('type') != 'mcp':
+            continue
+        info = connection.get('info') or {}
+        connections.append(
+            {
+                'server_id': info.get('id'),
+                'name': info.get('name'),
+                'read_only_tools': (connection.get('config') or {}).get('read_only_tools', []),
+            }
+        )
+    return {'policy': policy if isinstance(policy, dict) else {}, 'connections': connections}
+
+
+@router.put('/mcp/app/readonly-policy')
+async def set_mcp_app_readonly_policy(
+    form_data: MCPAppReadonlyPolicyForm, user=Depends(get_admin_user)
+):
+    """Admin-only: replace the operator-managed read-only allowlist."""
+    cleaned: dict[str, list[str]] = {}
+    for server_id, tools in form_data.policy.items():
+        if not isinstance(server_id, str) or not server_id:
+            raise HTTPException(status_code=422, detail='Invalid server id')
+        names = []
+        for name in tools:
+            if not isinstance(name, str) or not name.strip() or len(name) > 200:
+                raise HTTPException(status_code=422, detail='Invalid tool name')
+            name = name.strip()
+            if name not in names:
+                names.append(name)
+        cleaned[server_id] = names
+    await Config.upsert({app_trust_policy.READONLY_POLICY_CONFIG_KEY: cleaned})
+    return {'policy': cleaned}
 
 
 @router.get('/list', response_model=list[ToolAccessResponse])

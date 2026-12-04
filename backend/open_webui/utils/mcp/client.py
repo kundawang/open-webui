@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import math
+import secrets
 from contextlib import AsyncExitStack
 from typing import Optional
 from urllib.parse import urlsplit
@@ -236,6 +237,9 @@ class MCPClient:
         return MCPAppResult(
             embed={
                 'type': 'mcp_app',
+                # Unique per rendered App result so a trust grant can be scoped
+                # to this exact App instance rather than every card of the tool.
+                'instance_id': secrets.token_hex(16),
                 'server_id': self.server_name,
                 'tool_name': function_name,
                 'binding': app_binding(self.server_name, function_name),
