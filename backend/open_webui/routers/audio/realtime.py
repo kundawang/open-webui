@@ -86,6 +86,9 @@ class CallProtocol:
             else:
                 # Rejected turns must leave the provider's history as well as the chat.
                 return {'type': 'conversation.item.delete', 'item_id': event['item_id']}
+        elif kind == 'conversation.item.deleted':
+            # A client-initiated retention delete is confirmed; the item is gone.
+            self.transcripts.discard(event.get('item_id'))
         elif kind == 'response.created':
             self.responses.add(event['response']['id'])
             self.response_metadata[event['response']['id']] = event['response'].get('metadata') or {}
@@ -135,7 +138,16 @@ class CallProtocol:
             if not pcm or len(pcm) > 48000 or len(pcm) % 2:
                 raise ValueError('Invalid microphone audio')
             return event
-        if kind in {'input_audio_buffer.commit', 'input_audio_buffer.clear'} and set(event) == {'type'}:
+        if kind == 'input_audio_buffer.commit' and set(event) == {'type'}:
+            return event
+        if kind == 'input_audio_buffer.clear' and set(event) == {'type'}:
+            return event
+        if kind == 'conversation.item.delete' and set(event) == {'type', 'item_id'}:
+            # Only audio items observed on this provider session can be removed;
+            # this also prevents a stale client from deleting a same-id item after reconnect.
+            item_id = event['item_id']
+            if not isinstance(item_id, str) or not item_id or item_id not in self.transcripts:
+                raise ValueError('Unknown conversation item')
             return event
         if kind == 'response.cancel' and set(event) == {'type', 'response_id'}:
             if event['response_id'] not in self.responses:
@@ -385,6 +397,7 @@ async def realtime_call(ws: WebSocket):
             'audio.realtime.model',
             'audio.realtime.voice',
             'audio.realtime.transcription_model',
+            'audio.realtime.keep_recent_audio',
             'audio.realtime.input_params',
             'audio.realtime.prompt_template',
             'user.permissions',
@@ -445,6 +458,11 @@ async def realtime_call(ws: WebSocket):
         voice = override.voice or config.get('audio.realtime.voice')
         if not voice_model or not voice or not config.get('audio.realtime.transcription_model'):
             raise ValueError('Configure the Realtime model, voice, and transcription model')
+        try:
+            # 0 disables audio retention (legacy behavior); the client keeps the newest N.
+            keep_recent_audio = max(0, min(100, int(config.get('audio.realtime.keep_recent_audio') or 0)))
+        except (TypeError, ValueError):
+            keep_recent_audio = 0
         async with asyncio.timeout(30):
             async with asyncio.timeout(15):
                 ws_url, headers = await _get_realtime_connection(config)
@@ -506,7 +524,15 @@ async def realtime_call(ws: WebSocket):
             event = await upstream.receive_json()
             if event.get('type') != 'session.updated':
                 raise ValueError('Provider rejected voice configuration. Check model, voice, and transcription model.')
-        await ws.send_json({'type': 'bridge.ready', 'model': voice_model, 'voice': voice, 'sample_rate': 24000})
+        await ws.send_json(
+            {
+                'type': 'bridge.ready',
+                'model': voice_model,
+                'voice': voice,
+                'sample_rate': 24000,
+                'keep_recent_audio': keep_recent_audio,
+            }
+        )
 
         async def client_events():
             while True:

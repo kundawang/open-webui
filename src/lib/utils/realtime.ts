@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { AUDIO_API_BASE_URL } from '$lib/constants';
+import { AudioRetention, normalizeKeepRecent } from '$lib/utils/realtime-audio-retention';
 
 export type BridgeSubmission = {
 	status: 'submitted' | 'deferred' | 'rejected';
@@ -15,6 +16,8 @@ type CallContext = {
 	terminalId?: string;
 	voiceModel?: string;
 	voice?: string;
+	/** 0 (default) keeps every audio item; positive N retains the newest N. */
+	keepRecentAudio?: number;
 	messages: { role: string; content: string }[];
 };
 type VoiceTurn = {
@@ -115,6 +118,7 @@ export class RealtimeCall {
 	private clearId = 0;
 	private sentSamples = 0;
 	private clears = new Map<number, Set<string>>();
+	private retention?: AudioRetention;
 
 	constructor(private options: Options) {}
 
@@ -127,6 +131,12 @@ export class RealtimeCall {
 		this.callId = uuidv4();
 		try {
 			const context = this.options.context();
+			// Session-scoped audio retention; N=0 (default) never deletes.
+			this.retention = new AudioRetention(
+				normalizeKeepRecent(context.keepRecentAudio),
+				session,
+				(request) => this.send(request.command)
+			);
 			this.token = token;
 			this.configuration = JSON.stringify([
 				context.modelId,
@@ -287,7 +297,10 @@ export class RealtimeCall {
 			this.activeResponse ||
 			this.responseRequested ||
 			this.speaking ||
-			this.clears.size
+			this.clears.size ||
+			// Wait for retention deletions to be confirmed before a response that
+			// could still see more audio items than the provider allows.
+			this.retention?.isResponseBlocked()
 		)
 			return;
 		this.syncModel();
@@ -359,6 +372,8 @@ export class RealtimeCall {
 			if (event.sample_rate !== 24000) throw new Error('Wrong sample rate');
 			this.model = event.model;
 			this.voice = event.voice;
+			if (event.keep_recent_audio !== undefined)
+				this.retention?.setKeepRecent(event.keep_recent_audio);
 			this.connected = true;
 			this.connecting = false;
 			this.syncContext();
@@ -393,6 +408,8 @@ export class RealtimeCall {
 				this.flush();
 				return;
 			}
+			// The transcript is confirmed; register the original audio item for retention.
+			this.retention?.noteTranscript(event.item_id);
 			const session = this.session;
 			const modelId = this.options.context().modelId;
 			this.savingHistory++;
@@ -409,8 +426,11 @@ export class RealtimeCall {
 			userId
 				.finally(() => this.savingHistory--)
 				.then(() => {
-					if (session === this.session)
+					if (session === this.session) {
+						// The text is persisted, so the audio is safe to evict once N is exceeded.
+						this.retention?.notePersisted(event.item_id);
 						this.enqueue({ type: 'bridge.respond', item_id: event.item_id });
+					}
 				})
 				.catch(() => this.fail('Could not save the spoken message.'));
 		} else if (type === 'response.created') {
@@ -428,6 +448,14 @@ export class RealtimeCall {
 				audio: new Map(),
 				delegated: false
 			});
+			// Keep the source audio while this response (or its tool continuation) uses it.
+			const metadata = event.response?.metadata ?? {};
+			if (typeof metadata.input_item_id === 'string')
+				this.retention?.protect(metadata.input_item_id, `response:${event.response.id}`);
+			else if (typeof metadata.call_id === 'string') {
+				const turn = this.calls.get(metadata.call_id);
+				if (turn) this.retention?.protect(turn.inputId, `response:${event.response.id}`);
+			}
 		} else if (type === 'response.output_audio.delta') {
 			if (this.interrupted.has(event.response_id)) return;
 			const bytes = Uint8Array.from(atob(event.delta), (char) => char.charCodeAt(0));
@@ -521,6 +549,8 @@ export class RealtimeCall {
 				approval: false
 			};
 			this.calls.set(turn.callId, turn);
+			// The delegated chain (chat submission + spoken continuation) still cites this audio.
+			this.retention?.protect(inputId, `turn:${turn.callId}`);
 			// A replacement delegation suppresses any old result still waiting to be spoken.
 			this.commands = this.commands.filter((command) => !command.call_id);
 			const session = this.session;
@@ -565,6 +595,7 @@ export class RealtimeCall {
 		} else if (type === 'response.done') {
 			if (this.activeResponse === event.response.id) this.activeResponse = '';
 			this.responseRequested = false;
+			this.retention?.unprotect(`response:${event.response.id}`);
 			this.audio?.port.postMessage({ type: 'done', response_id: event.response.id });
 			const response = this.responses.get(event.response.id);
 			if (response) {
@@ -586,6 +617,13 @@ export class RealtimeCall {
 			}
 			if (['failed', 'incomplete'].includes(event.response.status))
 				this.options.error('The voice response did not complete.');
+			this.flush();
+		} else if (type === 'conversation.item.deleted') {
+			// Retention deletion confirmed; release the response gate for queued turns.
+			this.retention?.confirmDeleted(event.item_id);
+			this.flush();
+		} else if (type === 'conversation.item.delete.failed') {
+			this.retention?.deleteRejected(event.item_id);
 			this.flush();
 		}
 		this.options.change();
@@ -615,6 +653,9 @@ export class RealtimeCall {
 
 	private result(turn: VoiceTurn, status: string, answer: string, speak = true) {
 		turn.finished = true;
+		// The chat chain is settled; the source audio no longer needs protection
+		// (the spoken continuation is tracked separately via its response metadata).
+		this.retention?.unprotect(`turn:${turn.callId}`);
 		this.send({
 			type: 'bridge.result',
 			call_id: turn.callId,
@@ -796,6 +837,7 @@ export class RealtimeCall {
 		this.animationCalls.clear();
 		this.clears.clear();
 		this.clearId = 0;
+		this.retention = undefined;
 		this.options.change();
 	}
 }

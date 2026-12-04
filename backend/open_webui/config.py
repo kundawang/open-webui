@@ -1658,6 +1658,11 @@ AUDIO_REALTIME_OPENAI_API_KEY = os.getenv('AUDIO_REALTIME_OPENAI_API_KEY', '')
 AUDIO_REALTIME_MODEL = os.getenv('AUDIO_REALTIME_MODEL', 'gpt-realtime-2.1-mini')
 AUDIO_REALTIME_VOICE = os.getenv('AUDIO_REALTIME_VOICE', 'marin')
 AUDIO_REALTIME_TRANSCRIPTION_MODEL = os.getenv('AUDIO_REALTIME_TRANSCRIPTION_MODEL', 'gpt-transcribe')
+try:
+    # 0 (default) keeps every recorded audio item; positive N retains the newest N.
+    AUDIO_REALTIME_KEEP_RECENT_AUDIO = max(0, min(100, int(os.getenv('AUDIO_REALTIME_KEEP_RECENT_AUDIO', '0') or 0)))
+except (TypeError, ValueError):
+    AUDIO_REALTIME_KEEP_RECENT_AUDIO = 0
 audio_realtime_input_params = os.getenv('AUDIO_REALTIME_INPUT_PARAMS', '')
 try:
     audio_realtime_input_params = JSONCodec.loads(audio_realtime_input_params)
@@ -3240,6 +3245,7 @@ DEFAULT_CONFIG = {
     'audio.realtime.model': AUDIO_REALTIME_MODEL,
     'audio.realtime.voice': AUDIO_REALTIME_VOICE,
     'audio.realtime.transcription_model': AUDIO_REALTIME_TRANSCRIPTION_MODEL,
+    'audio.realtime.keep_recent_audio': AUDIO_REALTIME_KEEP_RECENT_AUDIO,
     'audio.realtime.input_params': AUDIO_REALTIME_INPUT_PARAMS,
     'audio.realtime.prompt_template': REALTIME_CALL_PROMPT_TEMPLATE,
     'audio.tts.engine': AUDIO_TTS_ENGINE,

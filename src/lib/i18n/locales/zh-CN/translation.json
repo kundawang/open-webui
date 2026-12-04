@@ -3796,6 +3796,8 @@
 	"settings.audio.realtime.entraHelp": "",
 	"settings.audio.realtime.inputParams": "",
 	"settings.audio.realtime.inputParamsHelp": "",
+	"settings.audio.realtime.keepRecentAudio": "保留最近 N 条原音频",
+	"settings.audio.realtime.keepRecentAudioHelp": "在 Realtime 提供方会话中保留原始录音的最近对话轮数 N。较早的音频只有在对应文字已确认并保存、且没有活跃响应引用时，才通过受支持的会话事件删除；下一个响应会等待删除确认后再发送。设为 0（默认）保留全部录音，保持原有行为。",
 	"settings.audio.realtime.openai": "",
 	"settings.chat.toolPermissionsAuto.description": "",
 	"settings.personal.about.checkForUpdates.label": "检查更新",

@@ -47,6 +47,7 @@
 		MODEL: 'gpt-realtime-2.1-mini',
 		VOICE: 'marin',
 		TRANSCRIPTION_MODEL: 'gpt-transcribe',
+		KEEP_RECENT_AUDIO: 0,
 		INPUT_PARAMS: null,
 		REALTIME_CALL_PROMPT_TEMPLATE: ''
 	};
@@ -97,6 +98,7 @@
 		AUDIO_REALTIME_MODEL: realtime.MODEL,
 		AUDIO_REALTIME_VOICE: realtime.VOICE,
 		AUDIO_REALTIME_TRANSCRIPTION_MODEL: realtime.TRANSCRIPTION_MODEL,
+		AUDIO_REALTIME_KEEP_RECENT_AUDIO: realtime.KEEP_RECENT_AUDIO,
 		AUDIO_REALTIME_INPUT_PARAMS: REALTIME_INPUT_PARAMS,
 		REALTIME_CALL_PROMPT_TEMPLATE: realtime.REALTIME_CALL_PROMPT_TEMPLATE,
 		AUDIO_TTS_OPENAI_API_BASE_URL: TTS_OPENAI_API_BASE_URL,
@@ -143,6 +145,7 @@
 		),
 		AUDIO_REALTIME_VOICE: $i18n.t('Voice'),
 		AUDIO_REALTIME_TRANSCRIPTION_MODEL: $i18n.t('Input Transcription Model'),
+		AUDIO_REALTIME_KEEP_RECENT_AUDIO: $i18n.t('settings.audio.realtime.keepRecentAudio'),
 		AUDIO_REALTIME_INPUT_PARAMS: $i18n.t('settings.audio.realtime.inputParams'),
 		REALTIME_CALL_PROMPT_TEMPLATE: $i18n.t('Prompt Template'),
 		AUDIO_STT_ENGINE: $i18n.t('settings.admin.audio.speechToTextEngine.label'),
@@ -285,6 +288,9 @@
 		const res = await updateAudioConfig(localStorage.token, {
 			realtime: {
 				...realtime,
+				KEEP_RECENT_AUDIO: Math.floor(
+					Math.max(0, Math.min(100, Number(realtime.KEEP_RECENT_AUDIO) || 0))
+				),
 				INPUT_PARAMS: realtimeInputParams,
 				REALTIME_CALL_PROMPT_TEMPLATE: (realtime.REALTIME_CALL_PROMPT_TEMPLATE ?? '').trim() || null
 			},
@@ -506,6 +512,21 @@
 						id="realtime-transcription-model"
 						class={inputClass}
 						bind:value={realtime.TRANSCRIPTION_MODEL}
+					/>
+				</AdminSettingField>
+				<AdminSettingField
+					label={$i18n.t('settings.audio.realtime.keepRecentAudio')}
+					description={$i18n.t('settings.audio.realtime.keepRecentAudioHelp')}
+					forId="realtime-keep-recent-audio"
+				>
+					<input
+						id="realtime-keep-recent-audio"
+						class={inputClass}
+						type="number"
+						min="0"
+						max="100"
+						step="1"
+						bind:value={realtime.KEEP_RECENT_AUDIO}
 					/>
 				</AdminSettingField>
 				<AdminSettingField

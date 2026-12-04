@@ -3809,6 +3809,8 @@
 	"settings.audio.realtime.entraHelp": "Uses DefaultAzureCredential on the backend server, not the signed-in browser user. Configure a managed identity or Azure credentials on the server.",
 	"settings.audio.realtime.inputParams": "Input Parameters",
 	"settings.audio.realtime.inputParamsHelp": "Additional parameters for realtime audio input in JSON format.",
+	"settings.audio.realtime.keepRecentAudio": "Keep recent original audio",
+	"settings.audio.realtime.keepRecentAudioHelp": "Number of recorded voice turns whose original audio stays in the Realtime provider session. Older audio is deleted through a supported session event only after its transcript is confirmed and saved and no active response references it; the next response waits for the deletion confirmation. Use 0 (default) to keep every recording and preserve the previous behavior.",
 	"settings.audio.realtime.openai": "OpenAI / compatible",
 	"settings.chat.toolPermissionsAuto.description": "Run low-risk tools automatically. Ask before risky or unclear actions.",
 	"settings.personal.about.checkForUpdates.label": "Check for updates",

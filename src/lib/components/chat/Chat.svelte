@@ -2755,6 +2755,7 @@
 					terminalId: $selectedTerminalId || undefined,
 					voiceModel: $config?.audio?.realtime?.model,
 					voice: model?.info?.meta?.voice?.voice || $config?.audio?.realtime?.voice,
+					keepRecentAudio: $config?.audio?.realtime?.keep_recent_audio ?? 0,
 					messages: createMessagesList(history, history.currentId).map((message) => {
 						const voice = message.meta?.voice;
 						const spoken = voice && message.model === voice.model && !message.output?.length;

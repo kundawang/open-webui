@@ -418,7 +418,12 @@ type Config = {
 		login_footer?: string;
 	};
 	audio?: {
-		realtime?: { enabled: boolean; model: string; voice: string };
+		realtime?: {
+			enabled: boolean;
+			model: string;
+			voice: string;
+			keep_recent_audio?: number;
+		};
 		stt: { engine: string };
 		tts: { engine: string; voice: string; split_on: string };
 	};

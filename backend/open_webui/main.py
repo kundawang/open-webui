@@ -2409,6 +2409,7 @@ async def get_app_config(request: Request):
         'audio.realtime.enabled',
         'audio.realtime.model',
         'audio.realtime.voice',
+        'audio.realtime.keep_recent_audio',
         'audio.tts.engine',
         'audio.tts.voice',
         'audio.tts.split_on',
@@ -2544,6 +2545,7 @@ async def get_app_config(request: Request):
                         'enabled': config.get('audio.realtime.enabled'),
                         'model': config.get('audio.realtime.model'),
                         'voice': config.get('audio.realtime.voice'),
+                        'keep_recent_audio': config.get('audio.realtime.keep_recent_audio') or 0,
                     },
                     'tts': {
                         'engine': config.get('audio.tts.engine'),
