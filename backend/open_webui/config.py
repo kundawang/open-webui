@@ -1557,6 +1557,22 @@ ENABLE_VIDEO_GENERATION = os.getenv('ENABLE_VIDEO_GENERATION', '').lower() == 't
 VIDEO_GENERATION_TIMEOUT = int(os.getenv('VIDEO_GENERATION_TIMEOUT', '900'))
 VIDEO_GENERATION_POLL_INTERVAL = float(os.getenv('VIDEO_GENERATION_POLL_INTERVAL', '5'))
 
+# A JSON list of video connections to provision from the environment on every startup.
+# Each entry mirrors a persisted video connection (url, key, type, config); the key stays
+# in the process environment and is never written to the config store or config responses.
+video_generation_connections = os.getenv('VIDEO_GENERATION_CONNECTIONS', '')
+try:
+    video_generation_connections = JSONCodec.loads(video_generation_connections)
+except JSONCodec.JSONDecodeError:
+    log.warning('VIDEO_GENERATION_CONNECTIONS is not valid JSON; no video connections will be provisioned from it')
+    video_generation_connections = None
+
+VIDEO_GENERATION_CONNECTIONS = video_generation_connections
+
+# The env-provisioned default video model, as a connection reference (``connection_id:model_id``)
+# or a bare model id. Only takes effect when no admin-set default exists.
+VIDEO_GENERATION_DEFAULT_MODEL = os.getenv('VIDEO_GENERATION_DEFAULT_MODEL', '')
+
 # Audio
 
 # Transcription

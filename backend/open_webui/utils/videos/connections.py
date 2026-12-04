@@ -8,12 +8,14 @@ exposes. Users pick a model by its reference,
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from typing import Any
 
 from aiocache import cached
 from fastapi import HTTPException, Request
+from open_webui.config import VIDEO_GENERATION_CONNECTIONS, VIDEO_GENERATION_DEFAULT_MODEL
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, MODELS_CACHE_TTL
 from open_webui.models.config import Config
@@ -37,6 +39,10 @@ log = logging.getLogger(__name__)
 
 VIDEO_CONNECTIONS_CONFIG_KEY = 'videos.connections'
 VIDEO_GENERATION_DEFAULT_MODEL_CONFIG_KEY = 'video_generation.default_model'
+
+# Marks a connection provisioned from the environment rather than the config store. Its key lives
+# only in the process environment, so it must never be written back or shown in a config response.
+VIDEO_CONNECTION_ENV_SOURCE = 'env'
 
 VIDEO_CONNECTION_TYPES = ('openai', 'comfyui')
 VIDEO_CONNECTION_AUTH_TYPES = IMAGE_CONNECTION_AUTH_TYPES
@@ -181,7 +187,7 @@ async def get_video_models(request: Request, user: UserModel, *, bypass_access: 
     A connection without model IDs offers every video model the server labels (LiteLLM), else its default
     model, or for ComfyUI the model its workflow sets.
     """
-    connections = await Config.get(VIDEO_CONNECTIONS_CONFIG_KEY) or []
+    connections = get_effective_video_connections(await Config.get(VIDEO_CONNECTIONS_CONFIG_KEY))
     user_group_ids = {group.id for group in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
 
     models = []
@@ -248,7 +254,9 @@ async def resolve_video_model(
             raise HTTPException(status_code=400, detail=f'Video model "{model}" was not found')
         log.debug('Video model %s is not available to %s; using the default', model, user.id)
 
-    default = find(await Config.get(VIDEO_GENERATION_DEFAULT_MODEL_CONFIG_KEY))
+    default = find(
+        get_effective_default_video_model(await Config.get(VIDEO_GENERATION_DEFAULT_MODEL_CONFIG_KEY))
+    )
     if default:
         return default['connection'], default['model']
 
@@ -256,3 +264,155 @@ async def resolve_video_model(
         return models[0]['connection'], models[0]['model']
 
     raise HTTPException(status_code=400, detail=ERROR_MESSAGES.DEFAULT('No video model is available'))
+
+
+# Environment-provisioned connections
+
+
+def _env_connection_id(connection_type: str, url: str) -> str:
+    """A stable, colon-free id for an env connection, so its model references survive restarts."""
+    digest = hashlib.sha256(f'{connection_type}\n{url}'.encode()).hexdigest()[:16]
+    return f'env-{digest}'
+
+
+def _env_default_grants() -> list[dict]:
+    from open_webui.utils.images.connections import PUBLIC_ACCESS_GRANTS
+
+    # Env connections serve the whole deployment, as the legacy image migration granted.
+    return [dict(grant) for grant in PUBLIC_ACCESS_GRANTS]
+
+
+def parse_env_video_connections(raw: Any) -> list[dict]:
+    """Validate the ``VIDEO_GENERATION_CONNECTIONS`` value into normalized video connections.
+
+    Raises ValueError with a message that never contains a key. The parsed key stays on the
+    returned connection only; callers keep it out of the config store and config responses.
+    """
+    if raw in (None, ''):
+        return []
+    if not isinstance(raw, list):
+        raise ValueError('VIDEO_GENERATION_CONNECTIONS must be a JSON list of connections')
+
+    connections = []
+    seen_urls: set[tuple[str, str]] = set()
+    for index, entry in enumerate(raw):
+        label = f'VIDEO_GENERATION_CONNECTIONS[{index}]'
+        if not isinstance(entry, dict):
+            raise ValueError(f'{label} must be a connection object')
+        url = str(entry.get('url') or '').strip()
+        if not url:
+            raise ValueError(f'{label} needs a url')
+        connection_type = str(entry.get('type') or 'openai')
+
+        # normalize_video_connection raises the detailed, key-free validation errors
+        # (bad type, auth type, provider, seconds, fps, size, params, ...).
+        connection = normalize_video_connection(
+            {
+                'id': _env_connection_id(connection_type, url),
+                'name': entry.get('name') or '',
+                'type': connection_type,
+                'url': url,
+                'key': entry.get('key') or '',
+                'config': {
+                    **(entry.get('config') if isinstance(entry.get('config'), dict) else {}),
+                    # A model list given flat on the entry (``model``/``model_ids``) is honored too.
+                    'model_ids': (entry.get('config') or {}).get('model_ids')
+                    or entry.get('model_ids')
+                    or ([entry['model']] if entry.get('model') else []),
+                    'access_grants': (entry.get('config') or {}).get('access_grants')
+                    or _env_default_grants(),
+                },
+            }
+        )
+        connection['source'] = VIDEO_CONNECTION_ENV_SOURCE
+
+        dedupe_key = (connection['type'], connection['url'])
+        if dedupe_key in seen_urls:
+            raise ValueError(f'{label} duplicates another env connection with the same type and url')
+        seen_urls.add(dedupe_key)
+        connections.append(connection)
+    return connections
+
+
+def get_env_video_connections() -> list[dict]:
+    """The env-provisioned connections, validated once at import time.
+
+    A malformed value logs a key-free warning and yields no connections rather than taking the
+    deployment down; startup validation re-raises it so the failure is visible in the boot log.
+    """
+    try:
+        return parse_env_video_connections(VIDEO_GENERATION_CONNECTIONS)
+    except (ValueError, TypeError) as e:
+        log.warning('Ignoring VIDEO_GENERATION_CONNECTIONS: %s', e)
+        return []
+
+
+ENV_VIDEO_CONNECTIONS = get_env_video_connections()
+
+
+def get_effective_video_connections(persisted: list[dict] | None) -> list[dict]:
+    """Persisted connections with the env-provisioned ones merged in, deduped by type and url.
+
+    A persisted connection with the same type and url wins: an admin who set the backend up in
+    the UI keeps their entry, and the env one is not duplicated. Env ids are never injected into
+    the persisted list, so nothing here reaches the config store.
+    """
+    persisted = list(persisted or [])
+    persisted_backends = {
+        (str(connection.get('type') or 'openai'), str(connection.get('url') or '').rstrip('/'))
+        for connection in persisted
+    }
+    merged = list(persisted)
+    for connection in ENV_VIDEO_CONNECTIONS:
+        if (connection['type'], connection['url']) in persisted_backends:
+            continue
+        merged.append(connection)
+    return merged
+
+
+def redact_env_video_connection(connection: dict) -> dict:
+    """A copy of a connection safe for a config response: env keys are never exposed."""
+    if connection.get('source') != VIDEO_CONNECTION_ENV_SOURCE:
+        return connection
+    safe = dict(connection)
+    safe['key'] = ''
+    return safe
+
+
+def get_effective_default_video_model(persisted_default: str | None) -> str:
+    """The admin-set default model, else the env one. Whether the reference resolves is left to
+    the caller's model lookup, which silently falls back when it does not exist."""
+    return str(persisted_default or '').strip() or (VIDEO_GENERATION_DEFAULT_MODEL or '').strip()
+
+
+async def bootstrap_env_video_connections() -> list[dict]:
+    """Validate the env video configuration at startup and report the provisioned connections.
+
+    Idempotent and write-free: env connections are merged on read, so restarting twice yields the
+    same effective list without persisting anything or duplicating entries. Raises ValueError on a
+    malformed ``VIDEO_GENERATION_CONNECTIONS`` so boot logs show the configuration error.
+    """
+    if VIDEO_GENERATION_CONNECTIONS is None:
+        raise ValueError('VIDEO_GENERATION_CONNECTIONS is not valid JSON (expected a list of connections)')
+    if VIDEO_GENERATION_CONNECTIONS == '':
+        return []
+    connections = parse_env_video_connections(VIDEO_GENERATION_CONNECTIONS)
+    if connections:
+        log.info(
+            'Provisioning %d video connection(s) from the environment: %s',
+            len(connections),
+            ', '.join(f'{connection["type"]}:{connection["url"]}' for connection in connections),
+        )
+    return connections
+
+
+async def bootstrap_env_video_config() -> None:
+    """Startup hook: surface an invalid env video configuration without taking the server down.
+
+    Validation errors carry no secrets; the failing value is skipped at read time anyway, so the
+    rest of the deployment keeps booting while the operator gets a clear boot-log error.
+    """
+    try:
+        await bootstrap_env_video_connections()
+    except (ValueError, TypeError) as e:
+        log.error('Invalid VIDEO_GENERATION_CONNECTIONS configuration: %s', e)

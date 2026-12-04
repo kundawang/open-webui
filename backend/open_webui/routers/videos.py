@@ -38,6 +38,7 @@ from open_webui.utils.videos.connections import (
     get_video_connection_provider,
     get_video_models,
     normalize_video_connection,
+    redact_env_video_connection,
     resolve_video_model,
 )
 from pydantic import BaseModel, ConfigDict
@@ -72,11 +73,20 @@ class VideosConfig(BaseModel):
 
 
 async def get_video_config_values() -> dict:
+    from open_webui.utils.videos.connections import get_effective_video_connections
+
     values = await Config.get_many(*VIDEO_CONFIG_KEYS.values())
+    persisted = values.get(VIDEO_CONNECTIONS_CONFIG_KEY) or []
+    # Env connections are shown alongside persisted ones for visibility, but with their keys
+    # stripped: an environment secret must never come back through a config read response.
+    connections = [
+        redact_env_video_connection(connection)
+        for connection in get_effective_video_connections(persisted)
+    ]
     return {
         'ENABLE_VIDEO_GENERATION': bool(values.get('video_generation.enable')),
         'VIDEO_GENERATION_DEFAULT_MODEL': values.get(VIDEO_GENERATION_DEFAULT_MODEL_CONFIG_KEY) or '',
-        'VIDEO_CONNECTIONS': values.get(VIDEO_CONNECTIONS_CONFIG_KEY) or [],
+        'VIDEO_CONNECTIONS': connections,
     }
 
 
@@ -87,10 +97,22 @@ async def get_config(request: Request, user=Depends(get_admin_user)):
 
 @router.post('/config/update')
 async def update_config(request: Request, form_data: VideosConfig, user=Depends(get_admin_user)):
+    from open_webui.utils.videos.connections import VIDEO_CONNECTION_ENV_SOURCE
+
+    raw_connections = []
+    for connection in form_data.VIDEO_CONNECTIONS:
+        data = connection.model_dump()
+        # Env-provisioned connections are not editable here: their key lives in the environment.
+        # Dropping them keeps the secret out of the store; they keep being merged in on read.
+        if data.get('source') == VIDEO_CONNECTION_ENV_SOURCE or str(data.get('id') or '').startswith('env-'):
+            continue
+        raw_connections.append(data)
     connections = []
     try:
-        for connection in form_data.VIDEO_CONNECTIONS:
-            connections.append(normalize_video_connection(connection.model_dump()))
+        for data in raw_connections:
+            normalized = normalize_video_connection(data)
+            normalized.pop('source', None)
+            connections.append(normalized)
     except (ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=ERROR_MESSAGES.DEFAULT(e))
 
