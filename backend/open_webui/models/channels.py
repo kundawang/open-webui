@@ -26,12 +26,14 @@ from sqlalchemy import (
     and_,
     case,
     delete,
+    false,
     func,
     or_,
     select,
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # Channel DB Schema
@@ -203,6 +205,10 @@ class ChannelWebhook(Base):
     token = Column(Text, nullable=False)
     last_used_at = Column(BigInteger, nullable=True)
 
+    # When enabled, @model mentions in messages delivered through this webhook
+    # trigger the same model reply chain as a manual mention.
+    enable_model_mentions = Column(Boolean, nullable=False, default=False, server_default=false())
+
     created_at = Column(BigInteger, nullable=False)
     updated_at = Column(BigInteger, nullable=False)
 
@@ -220,8 +226,34 @@ class ChannelWebhookModel(BaseModel):
     token: str
     last_used_at: Optional[int] = None  # timestamp in epoch (time_ns)
 
+    enable_model_mentions: bool = False
+
     created_at: int  # timestamp in epoch (time_ns)
     updated_at: int  # timestamp in epoch (time_ns)
+
+
+class ChannelWebhookEvent(Base):
+    """Stable identity for inbound webhook deliveries, used to make retries idempotent."""
+
+    __tablename__ = 'channel_webhook_event'
+
+    event_key = Column(Text, primary_key=True, unique=True)
+    webhook_id = Column(Text, nullable=False)
+    channel_id = Column(Text, nullable=False)
+    message_id = Column(Text, nullable=True)
+
+    created_at = Column(BigInteger, nullable=False)
+
+
+class ChannelWebhookEventModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    event_key: str
+    webhook_id: str
+    channel_id: str
+    message_id: Optional[str] = None
+
+    created_at: int  # timestamp in epoch (time_ns)
 
 
 # Forms
@@ -252,6 +284,7 @@ class CreateChannelForm(ChannelForm):
 class ChannelWebhookForm(BaseModel):
     name: str
     profile_image_url: Optional[str] = None
+    enable_model_mentions: Optional[bool] = False
 
     @field_validator('profile_image_url', mode='before')
     @classmethod
@@ -1018,6 +1051,7 @@ class ChannelTable:
                 profile_image_url=form_data.profile_image_url,
                 token=secrets.token_urlsafe(32),
                 last_used_at=None,
+                enable_model_mentions=bool(form_data.enable_model_mentions),
                 created_at=int(time.time_ns()),
                 updated_at=int(time.time_ns()),
             )
@@ -1067,6 +1101,8 @@ class ChannelTable:
                 return None
             webhook.name = form_data.name
             webhook.profile_image_url = form_data.profile_image_url
+            if form_data.enable_model_mentions is not None:
+                webhook.enable_model_mentions = form_data.enable_model_mentions
             webhook.updated_at = int(time.time_ns())
             await db.commit()
             return ChannelWebhookModel.model_validate(webhook)
@@ -1084,6 +1120,63 @@ class ChannelTable:
     async def delete_webhook_by_id(self, webhook_id: str, db: Optional[AsyncSession] = None) -> bool:
         async with get_async_db_context(db) as db:
             result = await db.execute(delete(ChannelWebhook).filter(ChannelWebhook.id == webhook_id))
+            await db.commit()
+            return result.rowcount > 0
+
+    # Webhook inbound event idempotency
+
+    async def get_webhook_event(
+        self, event_key: str, db: Optional[AsyncSession] = None
+    ) -> Optional[ChannelWebhookEventModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(ChannelWebhookEvent).filter(ChannelWebhookEvent.event_key == event_key)
+            )
+            event = result.scalars().first()
+            return ChannelWebhookEventModel.model_validate(event) if event else None
+
+    async def insert_webhook_event(
+        self,
+        event_key: str,
+        webhook_id: str,
+        channel_id: str,
+        message_id: Optional[str] = None,
+        db: Optional[AsyncSession] = None,
+    ) -> Optional[ChannelWebhookEventModel]:
+        """Claim an inbound event key. Returns the event on first delivery, None on a retry."""
+        async with get_async_db_context(db) as db:
+            event = ChannelWebhookEvent(
+                event_key=event_key,
+                webhook_id=webhook_id,
+                channel_id=channel_id,
+                message_id=message_id,
+                created_at=int(time.time_ns()),
+            )
+            db.add(event)
+            try:
+                await db.commit()
+            except IntegrityError:
+                # Another delivery already claimed this event key.
+                await db.rollback()
+                return None
+            except OperationalError:
+                # SQLite serializes writers: under a concurrent commit the
+                # loser can hit "database is locked". Treat it as a lost claim
+                # so the caller polls for the winner's message id.
+                await db.rollback()
+                return None
+            await db.refresh(event)
+            return ChannelWebhookEventModel.model_validate(event)
+
+    async def update_webhook_event_message_id(
+        self, event_key: str, message_id: str, db: Optional[AsyncSession] = None
+    ) -> bool:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                update(ChannelWebhookEvent)
+                .where(ChannelWebhookEvent.event_key == event_key)
+                .values(message_id=message_id)
+            )
             await db.commit()
             return result.rowcount > 0
 

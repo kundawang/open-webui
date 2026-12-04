@@ -29,7 +29,9 @@
 	let selectedWebhookId = null;
 
 	// Track pending changes from child components
-	let pendingChanges: { [webhookId: string]: { name: string; profile_image_url: string } } = {};
+	let pendingChanges: {
+		[webhookId: string]: { name: string; profile_image_url: string; enable_model_mentions: boolean };
+	} = {};
 
 	const loadWebhooks = async () => {
 		isLoading = true;

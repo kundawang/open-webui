@@ -1,4 +1,6 @@
+import asyncio
 import base64
+import hashlib
 import logging
 import time
 import uuid
@@ -1234,8 +1236,16 @@ async def app_channel_reply_handler(channel_id, message_id, user_id):
             )
 
 
-async def model_response_handler(request, channel, message, user, db=None):
+async def model_response_handler(request, channel, message, user, db=None, allow_webhook=False):
     if not await get_verified_user_by_id(user.id):
+        return
+
+    # Loop guard: model replies (meta.model_id) never start a new reply chain.
+    # Webhook deliveries are skipped on the normal message path; they only enter
+    # this handler via the explicit webhook path, which passes allow_webhook=True.
+    if message.meta and message.meta.get('model_id'):
+        return
+    if not allow_webhook and message.meta and message.meta.get('webhook'):
         return
 
     MODELS = {model['id']: model for model in await get_filtered_models(await get_all_models(request, user=user), user)}
@@ -2239,6 +2249,61 @@ async def delete_channel_webhook(
 
 class WebhookMessageForm(BaseModel):
     content: str
+    # Optional caller-provided stable identity; falls back to a delivery hash.
+    event_id: Optional[str] = None
+
+
+def _build_webhook_event_key(webhook_id: str, form_data: WebhookMessageForm, request: Request) -> str:
+    """Stable identity for an inbound delivery so retries never post twice."""
+    explicit_id = form_data.event_id or request.headers.get('Idempotency-Key') or request.headers.get('X-Event-Id')
+    if explicit_id:
+        digest = hashlib.sha256(explicit_id.strip().encode('utf-8')).hexdigest()
+    else:
+        fingerprint = f'{webhook_id}:{form_data.content}'
+        digest = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()
+    return f'webhook:{webhook_id}:{digest}'
+
+
+async def webhook_model_response_handler(request, webhook_id: str, message_id: str):
+    """Run the same model reply chain as a manual @model mention for a webhook message."""
+    async with get_async_db() as db:
+        webhook = await Channels.get_webhook_by_id(webhook_id, db=db)
+        message = await Messages.get_message_by_id(message_id, db=db)
+        if not webhook or not message or message.channel_id != webhook.channel_id:
+            return
+        if not message.meta or not message.meta.get('webhook'):
+            return
+        channel = await Channels.get_channel_by_id(webhook.channel_id, db=db)
+        user = await Users.get_user_by_id(webhook.user_id, db=db)
+    if not channel or not user:
+        return
+
+    # Verify each mentioned model is available to the webhook owner (same
+    # filtering a manual mention in this channel would be subject to).
+    available_models = {
+        model['id']
+        for model in await get_filtered_models(await get_all_models(request, user=user), user)
+    }
+    mentions = [m for m in extract_mentions(message.content) if m['id_type'] == 'M']
+    if not any(mention['id'] in available_models for mention in mentions):
+        return
+
+    await model_response_handler(request, channel, message, user, allow_webhook=True)
+
+
+async def _await_webhook_event_message_id(event_key: str, attempts: int = 50, delay: float = 0.1):
+    """Poll an inbound event until the winning delivery records its message id."""
+    existing_event = None
+    for _ in range(attempts):
+        try:
+            existing_event = await Channels.get_webhook_event(event_key)
+        except Exception:
+            # Under SQLite the winner's write lock can briefly block readers.
+            existing_event = None
+        if existing_event and existing_event.message_id:
+            return existing_event.message_id
+        await asyncio.sleep(delay)
+    return existing_event.message_id if existing_event else None
 
 
 @router.post('/webhooks/{webhook_id}/{token}')
@@ -2247,6 +2312,7 @@ async def post_webhook_message(
     webhook_id: str,
     token: str,
     form_data: WebhookMessageForm,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_async_session),
 ):
     """Public endpoint to post messages via webhook. No authentication required."""
@@ -2264,6 +2330,26 @@ async def post_webhook_message(
     if not channel:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
+    # Claim a stable identity for this inbound event before creating anything,
+    # so a retried delivery returns the original message instead of duplicating it.
+    # These calls deliberately omit the request-scoped session: a failed claim
+    # must not poison that session, and retry polling needs independent sessions
+    # while the winning delivery may hold a write lock.
+    event_key = _build_webhook_event_key(webhook_id, form_data, request)
+    existing_event = await Channels.get_webhook_event(event_key)
+    if existing_event:
+        # The winning delivery may still be writing its message; wait for it
+        # rather than returning a null message id.
+        message_id = existing_event.message_id or await _await_webhook_event_message_id(event_key)
+        return {'success': True, 'message_id': message_id, 'duplicate': True}
+
+    claimed_event = await Channels.insert_webhook_event(event_key, webhook.id, channel.id)
+    if not claimed_event:
+        # Lost an insertion race (duplicate key or SQLite writer lock): wait
+        # for the winning delivery to record its message id.
+        message_id = await _await_webhook_event_message_id(event_key)
+        return {'success': True, 'message_id': message_id, 'duplicate': True}
+
     # Create message with webhook identity stored in meta
     message = await Messages.insert_new_message(
         MessageForm(content=form_data.content, meta={'webhook': {'id': webhook.id}}),
@@ -2280,6 +2366,8 @@ async def post_webhook_message(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.DEFAULT('Failed to create message'),
         )
+
+    await Channels.update_webhook_event_message_id(event_key, message.id)
 
     # Update last_used_at
     await Channels.update_webhook_last_used_at(webhook_id, db=db)
@@ -2314,5 +2402,17 @@ async def post_webhook_message(
         event_data,
         to=f'channel:{channel.id}',
     )
+
+    # When a channel manager enables model mentions for this webhook, trigger
+    # the same reply chain as a manual mention. Disabled webhooks stay plain.
+    if webhook.enable_model_mentions:
+
+        async def background_handler():
+            try:
+                await webhook_model_response_handler(request, webhook.id, message.id)
+            except Exception:
+                log.exception('Webhook model response failed: webhook=%s message=%s', webhook.id, message.id)
+
+        background_tasks.add_task(background_handler)
 
     return {'success': True, 'message_id': message.id}

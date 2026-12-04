@@ -8,6 +8,7 @@
 	import ChevronDown from '$lib/components/icons/ChevronDown.svelte';
 	import Clipboard from '$lib/components/icons/Clipboard.svelte';
 	import GarbageBin from '$lib/components/icons/GarbageBin.svelte';
+	import Switch from '$lib/components/common/Switch.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 
 	import { toast } from 'svelte-sonner';
@@ -18,10 +19,15 @@
 
 	export let onClick = () => {};
 	export let onDelete = () => {};
-	export let onUpdate = (changes: { name: string; profile_image_url: string }) => {};
+	export let onUpdate = (changes: {
+		name: string;
+		profile_image_url: string;
+		enable_model_mentions: boolean;
+	}) => {};
 
 	let name = webhook.name;
 	let image = webhook.profile_image_url || '';
+	let enableModelMentions = webhook.enable_model_mentions ?? false;
 
 	// The server decides whether an external avatar host is fetched.
 	$: imageSrc = image.toLowerCase().startsWith('http')
@@ -29,8 +35,16 @@
 		: image;
 
 	// Notify parent when changes occur
-	$: if (name !== webhook.name || image !== (webhook.profile_image_url || '')) {
-		onUpdate({ name: name.trim() || webhook.name, profile_image_url: image });
+	$: if (
+		name !== webhook.name ||
+		image !== (webhook.profile_image_url || '') ||
+		enableModelMentions !== (webhook.enable_model_mentions ?? false)
+	) {
+		onUpdate({
+			name: name.trim() || webhook.name,
+			profile_image_url: image,
+			enable_model_mentions: enableModelMentions
+		});
 	}
 
 	let filesInputElement;
@@ -178,6 +192,27 @@
 						</button>
 					</Tooltip>
 				</div>
+			</div>
+
+			<div class="flex items-start justify-between gap-3 mt-3 pt-3 border-t border-base-100 dark:border-base-850">
+				<div class="min-w-0">
+					<label
+						for="webhook-model-mentions-{webhook.id}"
+						class="block text-xs font-medium text-base-700 dark:text-base-200"
+					>
+						{$i18n.t('Respond to @model mentions')}
+					</label>
+					<p class="text-base-500 text-xs mt-0.5 leading-snug">
+						{$i18n.t(
+							'When enabled, @model mentions in webhook messages trigger the same model reply as a manual mention. Only models available to the webhook owner respond.'
+						)}
+					</p>
+				</div>
+				<Switch
+					id="webhook-model-mentions-{webhook.id}"
+					bind:state={enableModelMentions}
+					ariaLabel={$i18n.t('Respond to @model mentions')}
+				/>
 			</div>
 		</div>
 	{/if}

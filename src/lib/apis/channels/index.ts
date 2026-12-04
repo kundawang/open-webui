@@ -793,6 +793,7 @@ export const deleteMessage = async (token: string = '', channel_id: string, mess
 type WebhookForm = {
 	name: string;
 	profile_image_url?: string;
+	enable_model_mentions?: boolean;
 };
 
 export const getChannelWebhooks = async (token: string = '', channel_id: string) => {
