@@ -1958,7 +1958,10 @@ async def delegate_task(
         do not put file IDs only in context.
     :param background: Return immediately and continue this chat when the sub-agent finishes
     :param model_id: ID of an available sub-agent model. Omit to use the current model
-    :return: Foreground result text, or a JSON dispatch handle for background work
+    :return: JSON object with the result ``summary`` (or ``error``) plus traceability fields
+        ``subagent_chat_id`` and ``delegation_id``; background calls return a dispatch handle.
+        A retried call with identical arguments reuses the in-flight sub-agent and returns the
+        same ``subagent_chat_id`` with ``retried: true`` instead of creating a duplicate.
     """
     if __request__ is None:
         return 'Error: request context not available.'

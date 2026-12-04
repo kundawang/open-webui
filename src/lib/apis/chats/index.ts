@@ -813,6 +813,47 @@ export const getChatById = async (token: string, id: string, signal?: AbortSigna
 	return res;
 };
 
+export type SubagentChatEntry = {
+	id: string;
+	title: string;
+	status: 'running' | 'completed' | 'error';
+	mode: 'foreground' | 'background' | string;
+	delegation_id?: string;
+	parent_chat_id: string;
+	parent_message_id?: string;
+	model?: string;
+	created_at: number;
+	updated_at: number;
+};
+
+export const getSubagentChats = async (token: string, parentChatId: string) => {
+	let error = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${parentChatId}/subagents`, {
+		method: 'GET',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		}
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return res.json();
+		})
+		.catch((err) => {
+			error = getErrorDetail(err);
+			console.error(err);
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res as SubagentChatEntry[] | null;
+};
+
 export const getChatByShareId = async (token: string, share_id: string) => {
 	let error = null;
 

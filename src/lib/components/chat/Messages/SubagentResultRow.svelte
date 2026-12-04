@@ -60,6 +60,18 @@
 		<div
 			class="mt-2 ml-3 border-l border-gray-100 dark:border-white/8 pl-3 text-[0.78125rem] leading-relaxed text-gray-600 dark:text-gray-400 whitespace-pre-wrap break-words"
 		>
+			{#if result.subagent_chat_id || result.subagent_chat_ids?.length}
+				<div class="flex flex-wrap gap-2 pb-2">
+					{#each result.subagent_chat_ids ?? (result.subagent_chat_id ? [result.subagent_chat_id] : []) as chatId}
+						<a
+							href={`/c/${chatId}`}
+							class="text-blue-600 dark:text-blue-400 hover:underline font-mono text-[0.6875rem]"
+						>
+							{$i18n.t('Open sub-agent chat')}: {chatId}
+						</a>
+					{/each}
+				</div>
+			{/if}
 			{content}
 		</div>
 	{/if}

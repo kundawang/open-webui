@@ -34,6 +34,10 @@ When done, end with a clear summary:
 - Any issues or open questions
 """
 
+# How long a retried foreground delegation waits for an already-running sub-agent before
+# returning its current (running) state. Normal foreground calls wait without this bound.
+FOREGROUND_RETRY_WAIT_SECONDS = 120
+
 MUTATING_MEMORY_TOOLS = {
     'add_memory',
     'delete_memory',
@@ -45,6 +49,162 @@ _background_active: set[str] = set()
 _background_lock = asyncio.Lock()
 _foreground_semaphore: asyncio.Semaphore | None = None
 _parent_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _subagent_trace(task: str, delegation_id: str, chat_id: str, mode: str, model_id: str) -> dict:
+    """Traceability fields stored on the delegation result and the parent message."""
+    return {
+        'delegation_id': delegation_id,
+        'subagent_chat_id': chat_id,
+        'mode': mode,
+        'task': task,
+        'model': model_id,
+    }
+
+
+async def _read_subagent_result(chat_id: str, user_id: str) -> dict:
+    """Read the current completion state of a sub-agent's assistant message."""
+    child_chat = await Chats.get_chat_by_id_and_user_id(chat_id, user_id)
+    if not child_chat:
+        return {'status': 'error', 'summary': '', 'error': 'Sub-agent chat no longer exists.'}
+    current_id = (child_chat.chat.get('history', {}) or {}).get('currentId') or child_chat.current_message_id
+    child_message = await Chats.get_message_by_id_and_message_id(chat_id, current_id)
+    if not child_message:
+        return {'status': 'error', 'summary': '', 'error': 'Sub-agent completion message no longer exists.'}
+    summary = child_message.get('content') or ''
+    if isinstance(summary, list):
+        summary = ''.join(
+            str(item.get('text', ''))
+            for item in summary
+            if isinstance(item, dict) and item.get('type') == 'text'
+        )
+    if not summary:
+        summary = ''.join(
+            str(part.get('text', ''))
+            for item in child_message.get('output') or []
+            if item.get('type') == 'message'
+            for part in item.get('content') or []
+            if part.get('type') == 'output_text'
+        )
+    error = child_message.get('error')
+    if isinstance(error, dict):
+        error = error.get('content') or 'Sub-agent failed.'
+    if error:
+        return {'status': 'error', 'summary': summary, 'error': error}
+    if child_message.get('done') is False:
+        return {'status': 'running', 'summary': summary, 'error': None}
+    return {'status': 'completed', 'summary': summary, 'error': None}
+
+
+async def _find_existing_delegation(
+    parent_chat_id: str,
+    parent_message_id: str | None,
+    task: str,
+    context: str,
+    model_id: str,
+    mode: str,
+    user_id: str,
+) -> dict | None:
+    """Return an in-flight delegation created by the same tool call, so a retried call reuses it.
+
+    Retries (stream interruptions, resumed approvals, re-entrant calls) re-execute the same
+    delegate_task call with identical arguments while the first attempt's sub-agent is still
+    running. Reusing the active link keeps one traceable delegation per logical call instead
+    of spawning duplicate sub-agent chats. Delegations that already finished are deliberately
+    not matched: an identical follow-up call in a new turn is a distinct delegation.
+    """
+    if not parent_message_id:
+        return None
+    parent_message = await Chats.get_message_by_id_and_message_id(parent_chat_id, parent_message_id)
+    if not parent_message:
+        return None
+    for entry in (parent_message.get('meta') or {}).get('subagents') or []:
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get('status') == 'active'
+            and entry.get('mode') == mode
+            and entry.get('task') == task
+            and (entry.get('context') or '') == context
+            and entry.get('model') == model_id
+        ):
+            child = await Chats.get_chat_by_id_and_user_id(entry['subagent_chat_id'], user_id)
+            if child and (child.meta or {}).get('type') == 'subagent':
+                return entry
+    return None
+
+
+async def _record_parent_message_link(
+    parent_chat_id: str,
+    parent_message_id: str | None,
+    trace: dict,
+    *,
+    context: str,
+    user_id: str,
+) -> None:
+    """Attach the sub-agent link to the parent assistant message's metadata for traceability."""
+    if not parent_message_id:
+        return
+    entry = {**trace, 'context': context, 'status': 'active', 'created_at': int(time.time())}
+    async with Chats._chat_transaction(parent_chat_id) as (_, chat):
+        if not chat or chat.user_id != user_id:
+            return
+        history = copy.deepcopy((chat.chat or {}).get('history') or {})
+        messages = history.get('messages') or {}
+        message = messages.get(parent_message_id)
+        if not message:
+            return
+        meta = copy.deepcopy(message.get('meta') or {})
+        links = [
+            link
+            for link in meta.get('subagents') or []
+            if link.get('delegation_id') != trace['delegation_id']
+            and link.get('subagent_chat_id') != trace['subagent_chat_id']
+        ]
+        links.append(entry)
+        meta['subagents'] = links
+        message['meta'] = meta
+        messages[parent_message_id] = message
+        history['messages'] = messages
+        chat.chat = {**(chat.chat or {}), 'history': history}
+        chat.updated_at = int(time.time())
+    await ChatMessages.upsert_message(parent_message_id, parent_chat_id, user_id, message)
+
+
+async def _mark_parent_message_link(
+    parent_chat_id: str,
+    parent_message_id: str | None,
+    delegation_id: str,
+    status: str,
+    *,
+    user_id: str,
+) -> None:
+    """Update the delegation link status (completed/error) on the parent message."""
+    if not parent_message_id:
+        return
+    async with Chats._chat_transaction(parent_chat_id) as (_, chat):
+        if not chat or chat.user_id != user_id:
+            return
+        history = copy.deepcopy((chat.chat or {}).get('history') or {})
+        messages = history.get('messages') or {}
+        message = messages.get(parent_message_id)
+        if not message:
+            return
+        meta = copy.deepcopy(message.get('meta') or {})
+        links = meta.get('subagents') or []
+        changed = False
+        for link in links:
+            if link.get('delegation_id') == delegation_id and link.get('status') != status:
+                link['status'] = status
+                link['updated_at'] = int(time.time())
+                changed = True
+        if not changed:
+            return
+        message['meta'] = meta
+        messages[parent_message_id] = message
+        history['messages'] = messages
+        chat.chat = {**(chat.chat or {}), 'history': history}
+    await ChatMessages.upsert_message(parent_message_id, parent_chat_id, user_id, message)
 
 
 async def get_subagent_models(request: Request, user: UserModel, model: dict) -> list[dict]:
@@ -516,93 +676,172 @@ async def delegate(
         if file.get('type') != 'image' and not is_raster_image_content_type(file.get('content_type'))
     ]
 
-    delegation_id = f'deleg_{uuid4().hex[:8]}'
-    foreground_semaphore = None
-    if background:
-        async with _background_lock:
-            if max_async is not None and len(_background_active) >= max_async:
-                return (
-                    f'Error: Async subagent capacity reached ({max_async} running). '
-                    'Wait for one to finish or increase subagents.max_async.'
-                )
-            _background_active.add(delegation_id)
-    elif max_concurrent is not None:
-        if _foreground_semaphore is None:
-            _foreground_semaphore = asyncio.Semaphore(max_concurrent)
-        foreground_semaphore = _foreground_semaphore
-        await foreground_semaphore.acquire()
-
     mode = 'background' if background else 'foreground'
-    try:
-        user = UserModel(**user_data)
-        chat_id = str(uuid4())
-        user_message_id = str(uuid4())
-        assistant_message_id = str(uuid4())
-        prompt = f'{task}\n\n## Context\n{context}' if context else task
-        prompt_files = delegated_files
-        user_message = {
-            'id': user_message_id,
-            'parentId': None,
-            'childrenIds': [assistant_message_id],
-            'role': 'user',
-            'content': prompt,
-            'timestamp': int(time.time()),
-            'models': [model_id],
-            **({'files': prompt_files} if prompt_files else {}),
-        }
-        chat = await Chats.insert_new_chat(
-            chat_id,
-            user.id,
-            ChatForm(
-                chat={
-                    'id': chat_id,
-                    'title': f'Sub-agent: {task[:60]}',
-                    'models': [model_id],
-                    'history': {
-                        'currentId': assistant_message_id,
-                        'messages': {
-                            user_message_id: user_message,
-                            assistant_message_id: {
-                                'id': assistant_message_id,
-                                'parentId': user_message_id,
-                                'childrenIds': [],
-                                'role': 'assistant',
-                                'content': '',
-                                'done': False,
-                                'model': model_id,
-                                'timestamp': int(time.time()),
-                            },
-                        },
-                    },
-                    'messages': [
-                        {
-                            'role': 'user',
-                            'content': prompt,
-                            **({'files': prompt_files} if prompt_files else {}),
-                        }
-                    ],
-                    'files': prompt_files,
-                }
-            ),
-            internal_meta={
-                'internal': True,
-                'type': 'subagent',
-                'parent_chat_id': parent_chat_id,
-                'parent_message_id': parent_message_id,
-                'delegation_id': delegation_id,
-                'mode': mode,
-            },
+
+    # Serialize the check-then-create window per parent chat: delegate_task calls in one turn
+    # run concurrently, and a retried call can re-enter while the first attempt is in flight.
+    # The lock makes the active-link lookup and the new chat creation atomic, so identical
+    # concurrent/re-entrant calls resolve to one delegation instead of racing into duplicates.
+    parent_lock = _parent_locks.setdefault(parent_chat_id, asyncio.Lock())
+    async with parent_lock:
+        # A retried tool call (resumed approval, reconnected stream, regenerated turn) re-enters
+        # with the same arguments. Reuse the in-flight delegation linked to this parent message
+        # instead of spawning a duplicate sub-agent chat and leaving error-shaped links behind.
+        existing = await _find_existing_delegation(
+            parent_chat_id,
+            parent_message_id,
+            task,
+            context,
+            model_id,
+            mode,
+            user_data['id'],
         )
-        if not chat:
-            raise RuntimeError('Failed to create sub-agent chat')
-    except Exception as exc:
+        if existing is not None:
+            if background:
+                return JSONCodec.dumps(
+                    {
+                        'status': 'dispatched',
+                        'delegation_id': existing['delegation_id'],
+                        'subagent_chat_id': existing['subagent_chat_id'],
+                        'mode': 'background',
+                        'task': task,
+                        'retried': True,
+                    },
+                    ensure_ascii=False,
+                )
+            # Foreground retry: wait for the in-flight sub-agent so the caller still gets its
+            # real summary instead of a placeholder. Bounded so a wedged task cannot hang the
+            # retry forever; on timeout the running state is returned with the traceable link.
+            child_state = await _read_subagent_result(existing['subagent_chat_id'], user_data['id'])
+            deadline = time.monotonic() + FOREGROUND_RETRY_WAIT_SECONDS
+            while child_state.get('status') == 'running' and time.monotonic() < deadline:
+                if (
+                    not await has_active_tasks(request.app.state.redis, existing['subagent_chat_id'])
+                    and child_state.get('summary')
+                ):
+                    break
+                await asyncio.sleep(0.5)
+                child_state = await _read_subagent_result(existing['subagent_chat_id'], user_data['id'])
+            retry_status = child_state.get('status', 'completed')
+            summary = child_state.get('summary') or ''
+            error = child_state.get('error')
+            return JSONCodec.dumps(
+                {
+                    'status': retry_status,
+                    'summary': summary
+                    or (
+                        'Sub-agent produced no output.'
+                        if retry_status != 'running'
+                        else 'Sub-agent is still running.'
+                    ),
+                    'error': error,
+                    **_subagent_trace(
+                        task,
+                        existing['delegation_id'],
+                        existing['subagent_chat_id'],
+                        'foreground',
+                        model_id,
+                    ),
+                    'retried': True,
+                },
+                ensure_ascii=False,
+            )
+
+        delegation_id = f'deleg_{uuid4().hex[:8]}'
+        foreground_semaphore = None
         if background:
             async with _background_lock:
-                _background_active.discard(delegation_id)
-        elif foreground_semaphore:
-            foreground_semaphore.release()
-        prefix = 'background ' if background else ''
-        return f'Error: failed to create {prefix}sub-agent: {exc}'
+                if max_async is not None and len(_background_active) >= max_async:
+                    return (
+                        f'Error: Async subagent capacity reached ({max_async} running). '
+                        'Wait for one to finish or increase subagents.max_async.'
+                    )
+                _background_active.add(delegation_id)
+        elif max_concurrent is not None:
+            if _foreground_semaphore is None:
+                _foreground_semaphore = asyncio.Semaphore(max_concurrent)
+            foreground_semaphore = _foreground_semaphore
+            await foreground_semaphore.acquire()
+
+        try:
+            user = UserModel(**user_data)
+            chat_id = str(uuid4())
+            user_message_id = str(uuid4())
+            assistant_message_id = str(uuid4())
+            prompt = f'{task}\n\n## Context\n{context}' if context else task
+            prompt_files = delegated_files
+            user_message = {
+                'id': user_message_id,
+                'parentId': None,
+                'childrenIds': [assistant_message_id],
+                'role': 'user',
+                'content': prompt,
+                'timestamp': int(time.time()),
+                'models': [model_id],
+                **({'files': prompt_files} if prompt_files else {}),
+            }
+            chat = await Chats.insert_new_chat(
+                chat_id,
+                user.id,
+                ChatForm(
+                    chat={
+                        'id': chat_id,
+                        'title': f'Sub-agent: {task[:60]}',
+                        'models': [model_id],
+                        'history': {
+                            'currentId': assistant_message_id,
+                            'messages': {
+                                user_message_id: user_message,
+                                assistant_message_id: {
+                                    'id': assistant_message_id,
+                                    'parentId': user_message_id,
+                                    'childrenIds': [],
+                                    'role': 'assistant',
+                                    'content': '',
+                                    'done': False,
+                                    'model': model_id,
+                                    'timestamp': int(time.time()),
+                                },
+                            },
+                        },
+                        'messages': [
+                            {
+                                'role': 'user',
+                                'content': prompt,
+                                **({'files': prompt_files} if prompt_files else {}),
+                            }
+                        ],
+                        'files': prompt_files,
+                    }
+                ),
+                internal_meta={
+                    'internal': True,
+                    'type': 'subagent',
+                    'parent_chat_id': parent_chat_id,
+                    'parent_message_id': parent_message_id,
+                    'delegation_id': delegation_id,
+                    'mode': mode,
+                },
+            )
+            if not chat:
+                raise RuntimeError('Failed to create sub-agent chat')
+
+            trace = _subagent_trace(task, delegation_id, chat_id, mode, model_id)
+            await _record_parent_message_link(
+                parent_chat_id,
+                parent_message_id,
+                trace,
+                context=context,
+                user_id=user.id,
+            )
+        except Exception as exc:
+            if background:
+                async with _background_lock:
+                    _background_active.discard(delegation_id)
+            elif foreground_semaphore:
+                foreground_semaphore.release()
+            prefix = 'background ' if background else ''
+            return f'Error: failed to create {prefix}sub-agent: {exc}'
 
     async def run_reserved() -> dict:
         try:
@@ -642,10 +881,18 @@ async def delegate(
             await request.app.state.CHAT_COMPLETION_HANDLER(child_request, form_data, user=user)
             message = await Chats.get_message_by_id_and_message_id(chat_id, assistant_message_id)
             if not message:
+                await _mark_parent_message_link(
+                    parent_chat_id,
+                    parent_message_id,
+                    delegation_id,
+                    'error',
+                    user_id=user.id,
+                )
                 return {
                     'status': 'error',
                     'summary': '',
                     'error': 'Sub-agent chat or completion message no longer exists.',
+                    **trace,
                 }
 
             summary = message.get('content') or ''
@@ -668,10 +915,18 @@ async def delegate(
             error = message.get('error')
             if isinstance(error, dict):
                 error = error.get('content') or 'Sub-agent failed.'
+            await _mark_parent_message_link(
+                parent_chat_id,
+                parent_message_id,
+                delegation_id,
+                'error' if error else 'completed',
+                user_id=user.id,
+            )
             return {
                 'status': 'error' if error else 'completed',
                 'summary': summary or ('Sub-agent produced no output.' if not error else ''),
                 'error': error,
+                **trace,
             }
         except asyncio.CancelledError:
             await Chats.upsert_message_to_chat_by_id_and_message_id(
@@ -700,10 +955,18 @@ async def delegate(
         try:
             result = await run_reserved()
         except asyncio.CancelledError:
-            result = {'status': 'interrupted', 'summary': '', 'error': 'cancelled'}
+            result = {'status': 'interrupted', 'summary': '', 'error': 'cancelled', **trace}
             cancelled = True
         except Exception as exc:
-            result = {'status': 'error', 'summary': '', 'error': str(exc)}
+            result = {'status': 'error', 'summary': '', 'error': str(exc), **trace}
+
+        await _mark_parent_message_link(
+            parent_chat_id,
+            parent_message_id,
+            delegation_id,
+            'interrupted' if result.get('status') == 'interrupted' else result.get('status', 'completed'),
+            user_id=user.id,
+        )
 
         duration = f'{time.time() - started_at:.1f}s'
         lines = [
@@ -842,6 +1105,7 @@ async def delegate(
                 'subagent_chat_id': chat_id,
                 'mode': 'background',
                 'task': task,
+                **trace,
             },
             ensure_ascii=False,
         )
@@ -851,13 +1115,47 @@ async def delegate(
     except asyncio.CancelledError:
         if asyncio.current_task() and asyncio.current_task().cancelling():
             raise
-        return 'Error: sub-agent was cancelled.'
+        await _mark_parent_message_link(
+            parent_chat_id, parent_message_id, delegation_id, 'interrupted', user_id=user.id
+        )
+        return JSONCodec.dumps(
+            {
+                'status': 'interrupted',
+                'summary': '',
+                'error': 'sub-agent was cancelled.',
+                **trace,
+            },
+            ensure_ascii=False,
+        )
     except Exception as exc:
-        return f'Error: {exc}'
+        await _mark_parent_message_link(
+            parent_chat_id, parent_message_id, delegation_id, 'error', user_id=user.id
+        )
+        return JSONCodec.dumps(
+            {
+                'status': 'error',
+                'summary': '',
+                'error': str(exc),
+                **trace,
+            },
+            ensure_ascii=False,
+        )
 
     if result.get('status') != 'completed':
-        error_text = f'Error: {result.get("error") or "sub-agent failed."}'
-        if result.get('summary'):
-            return f'{error_text}\nPartial output:\n{result["summary"]}'
-        return error_text
-    return result.get('summary') or 'Sub-agent produced no output.'
+        return JSONCodec.dumps(
+            {
+                'status': 'error',
+                'summary': result.get('summary') or '',
+                'error': result.get('error') or 'sub-agent failed.',
+                **trace,
+            },
+            ensure_ascii=False,
+        )
+    return JSONCodec.dumps(
+        {
+            'status': 'completed',
+            'summary': result.get('summary') or 'Sub-agent produced no output.',
+            **trace,
+        },
+        ensure_ascii=False,
+    )

@@ -1750,6 +1750,63 @@ async def send_chat_message_event_by_id(
         return False
 
 
+# Get Sub-Agent Chats By Parent Chat Id
+
+
+@router.get('/{id}/subagents')
+async def get_subagent_chats(
+    id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Traceability view of sub-agent delegations spawned from this parent chat.
+
+    Restricted to sub-agent chats owned by the caller under this specific parent chat;
+    no message contents are returned. A deleted parent (cascade-deleting its internal
+    children) or a chat the caller may not read yields 404/403, so stale links cannot
+    be used to read anything through this endpoint.
+    """
+    parent = await Chats.get_accessible_chat_by_id(id, user, db=db, permission='read')
+    if not parent:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    subagent_chats = await Chats.get_subagent_chats_by_parent_id(id, user.id, db=db)
+    response = []
+    for child in subagent_chats:
+        meta = child.meta or {}
+        history = (child.chat or {}).get('history') or {}
+        current_id = history.get('currentId') or child.current_message_id
+        current_message = (history.get('messages') or {}).get(current_id) or {}
+        done = current_message.get('done')
+        error = current_message.get('error')
+        if isinstance(error, dict):
+            error = error.get('content')
+        if error:
+            child_status = 'error'
+        elif done is False:
+            child_status = 'running'
+        else:
+            child_status = 'completed'
+        response.append(
+            {
+                'id': child.id,
+                'title': child.title,
+                'status': child_status,
+                'mode': meta.get('mode', 'foreground'),
+                'delegation_id': meta.get('delegation_id'),
+                'parent_chat_id': meta.get('parent_chat_id') or id,
+                'parent_message_id': meta.get('parent_message_id'),
+                'model': current_message.get('model'),
+                'created_at': child.created_at,
+                'updated_at': child.updated_at,
+            }
+        )
+    return response
+
+
 # Delete Chat By Id
 
 

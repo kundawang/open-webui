@@ -227,6 +227,26 @@
 	$: parsedArgs = parseArguments(args);
 	$: parsedResult = parseJSONString(result);
 
+	// delegate_task results carry a traceable link to the sub-agent chat they spawned.
+	$: subagentTrace = (() => {
+		if (
+			attributes.name !== 'delegate_task' ||
+			!parsedResult ||
+			typeof parsedResult !== 'object' ||
+			Array.isArray(parsedResult)
+		) {
+			return null;
+		}
+		const trace = parsedResult as Record<string, unknown>;
+		if (typeof trace.subagent_chat_id !== 'string') return null;
+		return {
+			subagent_chat_id: trace.subagent_chat_id,
+			delegation_id: typeof trace.delegation_id === 'string' ? trace.delegation_id : undefined,
+			mode: typeof trace.mode === 'string' ? trace.mode : undefined,
+			status: typeof trace.status === 'string' ? trace.status : undefined
+		};
+	})();
+
 	const toggleOpen = () => {
 		open = !open;
 	};
@@ -478,6 +498,22 @@
 							>
 								{$i18n.t('Output')}
 							</div>
+							{#if subagentTrace}
+								<a
+									href={`/c/${subagentTrace.subagent_chat_id}`}
+									class="flex items-center gap-1.5 mb-2 px-1 text-xs text-blue-600 dark:text-blue-400 hover:underline break-all"
+									on:click|stopPropagation
+								>
+									<span class="shrink-0">
+										{subagentTrace.mode === 'background'
+											? $i18n.t('Open background sub-agent chat')
+											: $i18n.t('Open sub-agent chat')}
+									</span>
+									<span class="font-mono text-[0.6875rem] text-gray-400 dark:text-gray-500 truncate">
+										{subagentTrace.delegation_id ?? subagentTrace.subagent_chat_id}
+									</span>
+								</a>
+							{/if}
 							<div class="w-full max-w-none!">
 								{#if typeof parsedResult === 'object' && parsedResult !== null}
 									<pre
