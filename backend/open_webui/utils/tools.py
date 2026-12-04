@@ -26,6 +26,7 @@ from langchain_core.utils.function_calling import (
     convert_to_openai_function as convert_pydantic_model_to_openai_function_spec,
 )
 from open_webui.utils.machines import is_machine_ref
+from open_webui.utils.machines.visible_terminal import VISIBLE_TERMINAL_TOOL_NAME
 from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL
 from open_webui.env import (
     AIOHTTP_CLIENT_ALLOW_REDIRECTS,
@@ -1737,6 +1738,26 @@ async def get_machine_tools(
             'spec': tool_spec,
             'type': 'terminal',
             'user_shell_tools': connection_config.get('user_shell_tools', 'auto'),
+        }
+
+    # Model-opened visible terminal: a synthetic Open WebUI tool that drives the machine's
+    # own PTY session API. It rides this connection's authorization and the normal approval
+    # pipeline, so it never extends what run_command could do on this machine.
+    if VISIBLE_TERMINAL_TOOL_NAME not in tools_dict:
+        from open_webui.utils.machines.visible_terminal import (
+            OPEN_VISIBLE_TERMINAL_SPEC,
+            visible_terminal_tool,
+        )
+
+        visible_callable = await get_async_tool_function_and_apply_extra_params(
+            visible_terminal_tool(connection, headers, cookies, user, metadata, request=request),
+            {},
+        )
+        tools_dict[VISIBLE_TERMINAL_TOOL_NAME] = {
+            'tool_id': f'machine:{machine_id}',
+            'callable': visible_callable,
+            'spec': clean_openai_tool_schema(OPEN_VISIBLE_TERMINAL_SPEC),
+            'type': 'terminal',
         }
 
     return tools_dict, system_prompt

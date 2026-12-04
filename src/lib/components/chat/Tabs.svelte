@@ -104,7 +104,11 @@
 	import UntitledFile from './Tabs/UntitledFile.svelte';
 	import QuickOpen from './Tabs/QuickOpen.svelte';
 	import MachinePicker, { type MachineOption } from './Tabs/MachinePicker.svelte';
-	import { machineIdOf, selectMachine } from '$lib/utils/machines';
+	import {
+		findVisibleTerminalTab,
+		machineIdOf,
+		selectMachine
+	} from '$lib/utils/machines';
 	import { terminalIconName } from '$lib/utils/terminal';
 	import VoiceNote from './Tabs/VoiceNote.svelte';
 	import Browser from './Tabs/Browser.svelte';
@@ -284,6 +288,16 @@
 	};
 	let sessionFailures: Record<string, { message: string; status?: number }> = {};
 	let sessionAttempts: Record<string, number> = {};
+	// Model terminal events can arrive before the saved view finishes loading; hold them
+	// and open the tabs once the workspace is ready.
+	type ModelTerminalDetail = {
+		sessionId: string;
+		machineId: string;
+		command: string;
+		title?: string;
+		workdir?: string;
+	};
+	let pendingModelTerminals: ModelTerminalDetail[] = [];
 
 	export function captureView() {
 		if (!viewEntry || !viewReady) return;
@@ -1254,6 +1268,58 @@
 		});
 		if (viewEntry && viewReady) startSession(viewEntry, tabs.tabs.find((tab) => tab.id === id)!);
 	};
+	/**
+	 * Open the PTY session a model created with open_visible_terminal.
+	 *
+	 * The session already exists on the machine (the backend tool created it under the same
+	 * authorization as run_command), so no new session is POSTed: the tab binds to `sessionId`,
+	 * and XTerminal's resume cursor reconnects to the same shell after a reload or disconnect.
+	 */
+	const openModelTerminalTab = (detail: ModelTerminalDetail) => {
+		if (!viewReady || !viewEntry) {
+			// Defer until the view loads; a duplicate session id is dropped on flush.
+			pendingModelTerminals = [...pendingModelTerminals, detail];
+			return;
+		}
+		if (!detail.sessionId || !detail.machineId || !isMachineReachable(detail.machineId)) return;
+		// Reconnecting or a duplicate event must focus the existing shell, never open a clone.
+		const existing = findVisibleTerminalTab(tabs.tabs, detail.sessionId);
+		if (existing?.id) {
+			selectTab(existing.id);
+			showTabs.set(true);
+			return;
+		}
+		const target = resolveMachineTarget(detail.machineId, $machines ?? [], localStorage.token ?? '', {
+			chatId: panelChatId,
+			modelId: modelId ?? null
+		});
+		if (!target) return;
+		let terminalNumber = 1;
+		while (tabs.tabs.some((tab) => tab.kind === 'terminal' && tab.terminalNumber === terminalNumber))
+			terminalNumber++;
+		const id = `model-terminal:${detail.sessionId}`;
+		openPanel({
+			id,
+			kind: 'terminal',
+			label: detail.title?.trim() || detail.command?.trim() || `${$i18n.t('Terminal')} ${terminalNumber}`,
+			terminalNumber,
+			machineId: detail.machineId,
+			sessionId: detail.sessionId,
+			// Marks a model-opened shell so close/restore behavior can distinguish it.
+			modelTerminal: {
+				source: 'model',
+				command: detail.command,
+				...(detail.workdir ? { workdir: detail.workdir } : {})
+			},
+			target: { ...target }
+		});
+	};
+	// Open any terminals whose event landed before the view was ready, once it is.
+	$: if (viewReady && viewEntry && pendingModelTerminals.length) {
+		const queued = pendingModelTerminals;
+		pendingModelTerminals = [];
+		for (const detail of queued) openModelTerminalTab(detail);
+	}
 	const openDesktop = () => {
 		if (!selectedConnection) return askForMachine(openDesktop);
 		openPanel({
@@ -1888,6 +1954,17 @@
 	onMount(() => {
 		if (appLayout) appLayout.openPageTab = openPageTab;
 		const unregisterCapture = registerChatViewCapture(captureView);
+		const onVisibleTerminal = (event: Event) => {
+			const detail = (event as CustomEvent).detail ?? {};
+			openModelTerminalTab({
+				sessionId: String(detail.session_id ?? detail.sessionId ?? ''),
+				machineId: String(detail.machine_id ?? detail.machineId ?? $selectedMachineId ?? ''),
+				command: String(detail.command ?? ''),
+				title: detail.title ? String(detail.title) : undefined,
+				workdir: detail.workdir ? String(detail.workdir) : undefined
+			});
+		};
+		eventTarget.addEventListener('terminal:open-visible', onVisibleTerminal);
 		const unsubscribeViews = chatViewChanges.subscribe(() => {
 			if (!viewEntry || !viewReady) return;
 			tabs = viewEntry.state.panels;
@@ -1918,6 +1995,7 @@
 		return () => {
 			if (appLayout?.openPageTab === openPageTab) delete appLayout.openPageTab;
 			unregisterCapture();
+			eventTarget.removeEventListener('terminal:open-visible', onVisibleTerminal);
 			unsubscribeViews();
 			document.removeEventListener('keydown', handleWorkspaceShortcut, true);
 			unsubscribeVisibility();

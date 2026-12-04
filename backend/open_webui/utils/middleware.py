@@ -1014,6 +1014,8 @@ async def machine_event_handler(
     - display_file  → emits 'machine:display_file' to open the file preview.
     - write_file / replace_file_content → emits 'machine:write_file' to refresh.
     - run_command → emits 'machine:run_command' with cwd to refresh if relevant.
+    - open_visible_terminal → emits 'machine:open_visible_terminal' to open the
+      model-created PTY session in a visible Terminal tab.
     """
     if not event_emitter:
         return
@@ -1058,6 +1060,34 @@ async def machine_event_handler(
                 'data': {},
             }
         )
+    elif tool_function_name == 'open_visible_terminal':
+        result = parse_machine_tool_result(tool_result)
+        # The tool result carries the session the machine created; the frontend opens a
+        # Terminal tab bound to that exact session id.
+        if isinstance(result, dict) and result.get('session_id'):
+            await event_emitter(
+                {
+                    'type': 'machine:open_visible_terminal',
+                    'data': {
+                        'session_id': result['session_id'],
+                        # Names the machine that owns the session so the client opens the tab
+                        # on the same connection rather than whatever machine is selected.
+                        'machine_id': result.get('machine_id'),
+                        'command': tool_function_params.get('command', ''),
+                        **(
+                            {'title': result['title']}
+                            if isinstance(result.get('title'), str) and result['title']
+                            else {}
+                        ),
+                        **(
+                            {'workdir': result['workdir']}
+                            if isinstance(result.get('workdir'), str) and result['workdir']
+                            else {}
+                        ),
+                        'input_delivered': result.get('input_delivered', True),
+                    },
+                }
+            )
 
 
 async def chat_completion_tools_handler(

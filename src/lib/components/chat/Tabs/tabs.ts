@@ -38,6 +38,12 @@ export type Tab = {
 	target?: MachineTarget;
 	browserBaseUrl?: string;
 	context?: MachineContext | null;
+	/** A terminal tab the model opened with open_visible_terminal, rather than the user. */
+	modelTerminal?: {
+		source: 'model';
+		command: string;
+		workdir?: string;
+	};
 	/** For a preview tab: the cited source it shows. */
 	embed?: any;
 };

@@ -66,3 +66,12 @@ export const normalizeViewMachineId = <T extends Dict>(state: T): T => {
 /** Machine events were sent as terminal:*. Returns the event name without either prefix. */
 export const machineEventName = (type: string): string | null =>
 	isMachineRef(type) ? type.slice(type.indexOf(':') + 1) : null;
+
+// Visible-terminal normalization and session identity live in a dependency-free module so
+// they can be unit-tested without pulling in Svelte/store/API imports.
+export {
+	findVisibleTerminalTab,
+	normalizeVisibleTerminalEvent,
+	type VisibleTerminalEvent,
+	type TerminalTabLike
+} from './visibleTerminal';

@@ -195,7 +195,8 @@
 		isMachineRef,
 		machineEventName,
 		machineIdOf,
-		metaMachineIdOf
+		metaMachineIdOf,
+		normalizeVisibleTerminalEvent
 	} from '$lib/utils/machines';
 
 	export let chatIdProp = '';
@@ -1686,6 +1687,23 @@
 			showFileNavDir.set(data.path);
 		} else if (event === 'run_command' && !machineContext?.file) {
 			showFileNavDir.set('/');
+		} else if (event === 'open_visible_terminal') {
+			// The backend already created the PTY session under this chat's machine
+			// authorization; normalize (with the machine identity check) and ask the
+			// workspace to open a Terminal tab bound to that exact session.
+			const visible = normalizeVisibleTerminalEvent(data, $selectedMachineId);
+			if (!visible) return;
+			eventTarget.dispatchEvent(
+				new CustomEvent('terminal:open-visible', {
+					detail: {
+						session_id: visible.sessionId,
+						machine_id: visible.machineId,
+						command: visible.command,
+						...(visible.title ? { title: visible.title } : {}),
+						...(visible.workdir ? { workdir: visible.workdir } : {})
+					}
+				})
+			);
 		}
 	};
 
