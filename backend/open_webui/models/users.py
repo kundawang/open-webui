@@ -87,6 +87,7 @@ class InterfaceSettings(BaseModel):
     insertSuggestionPrompt: bool | None = None
     keepFollowUpPrompts: bool | None = None
     insertFollowUpPrompt: bool | None = None
+    skipFollowUpsWhenQueuePending: bool | None = None
     regenerateMenu: bool | None = None
     enableMessageQueue: bool | None = None
     largeTextAsFile: bool | None = None

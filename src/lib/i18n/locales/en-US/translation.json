@@ -4285,6 +4285,8 @@
 	"settings.personal.interface.floatingQuickActions.label": "Floating Quick Actions",
 	"settings.personal.interface.followUpAutoGeneration.description": "Generate suggested follow-up prompts after responses.",
 	"settings.personal.interface.followUpAutoGeneration.label": "Follow-Up Auto-Generation",
+	"settings.personal.interface.skipFollowUpsWhenQueuePending.description": "Skip generating suggested follow-up questions when the chat queue still has pending messages at the end of a reply.",
+	"settings.personal.interface.skipFollowUpsWhenQueuePending.label": "Skip Suggested Follow-Ups When Queue Has Pending Messages",
 	"settings.personal.interface.fontFamily.description": "Use a local font family for the app interface.",
 	"settings.personal.interface.fontFamily.label": "Font Family",
 	"settings.personal.interface.hapticFeedback.label": "Haptic Feedback",

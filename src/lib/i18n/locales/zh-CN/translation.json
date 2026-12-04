@@ -4273,6 +4273,8 @@
 	"settings.personal.interface.floatingQuickActions.label": "快捷操作浮窗",
 	"settings.personal.interface.followUpAutoGeneration.description": "在回答后生成建议的后续提示词。",
 	"settings.personal.interface.followUpAutoGeneration.label": "自动生成追问",
+	"settings.personal.interface.skipFollowUpsWhenQueuePending.description": "开启后，当回复结束时该聊天的队列中仍有待发送消息，就不再启动生成建议追问的小模型；若排队消息在回复中途被取消，或队列在流结束前已清空，则照常生成建议追问。",
+	"settings.personal.interface.skipFollowUpsWhenQueuePending.label": "队列中有待发送消息时跳过建议追问",
 	"settings.personal.interface.fontFamily.description": "为应用界面使用本地字体。",
 	"settings.personal.interface.fontFamily.label": "字体",
 	"settings.personal.interface.hapticFeedback.label": "震动反馈",

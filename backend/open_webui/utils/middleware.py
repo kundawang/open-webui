@@ -103,6 +103,10 @@ from open_webui.utils.filter import (
     get_filter_functions,
     process_filter_functions,
 )
+from open_webui.utils.follow_up_queue import (
+    follow_up_launch_allowed,
+    user_skips_follow_ups_for_queue,
+)
 from open_webui.utils.images.connections import get_requested_image_model
 from open_webui.utils.json_codec import JSONCodec, dumps_bytes
 from open_webui.utils.mcp.apps import MCPAppResult
@@ -3677,16 +3681,28 @@ async def background_tasks_handler(ctx):
     tasks = ctx['tasks']
     event_emitter = ctx['event_emitter']
 
-    if not await get_verified_user_by_id(user.id):
+    # Re-fetch at the launch point so the per-user switch reflects the
+    # persisted value rather than the auth dependency's request-time object.
+    fresh_user = await get_verified_user_by_id(user.id)
+    if not fresh_user:
         return
 
-    # Messages the user sent while this reply ran are answered now; follow-ups for it would go unused.
-    if is_saved_chat_id(metadata.get('chat_id')) and await ChatMessages.has_queued_message(
-        metadata['chat_id'], metadata['message_id']
-    ):
+    # The reply stream has ended and this handler is the actual background-task
+    # launch point. Read the queue state live here, before draining it: a
+    # message queued while the reply streamed may have been cancelled (its row
+    # deleted) before the stream ended, so the end-of-stream observation is
+    # what the follow-up decision must use. A queue that already drained is
+    # likewise seen as empty, which restores follow-ups for the next turn.
+    queue_pending = False
+    if is_saved_chat_id(metadata.get('chat_id')) and metadata.get('message_id'):
+        queue_pending = await ChatMessages.has_queued_message(
+            metadata['chat_id'], metadata['message_id']
+        )
+
+    # Messages the user sent while this reply ran are answered now.
+    if queue_pending:
         from open_webui.utils.subagents import get_pending_run, process_pending_internal_messages
 
-        tasks = {key: value for key, value in (tasks or {}).items() if key != TASKS.FOLLOW_UP_GENERATION}
         try:
             await process_pending_internal_messages(
                 request, metadata['chat_id'], user.id, get_pending_run(metadata), reply_id=metadata['message_id']
@@ -3746,61 +3762,86 @@ async def background_tasks_handler(ctx):
         model_id = form_data['model'] if ctx.get('model', {}).get('owned_by') == 'router' else message['model']
         if tasks and messages:
             if TASKS.FOLLOW_UP_GENERATION in tasks and tasks[TASKS.FOLLOW_UP_GENERATION]:
-                follow_up_messages = list(messages)
-                assistant_message = ctx.get('assistant_message')
-                if not is_saved_chat_id(metadata.get('chat_id')) and assistant_message:
-                    if follow_up_messages[-1].get('role') == 'assistant' and (
-                        follow_up_messages[-1].get('id') == metadata['message_id']
-                        or get_content_from_message(follow_up_messages[-1])
-                        == get_content_from_message(assistant_message)
-                    ):
-                        follow_up_messages.pop()
-                    follow_up_messages.append({**assistant_message, 'role': 'assistant', 'id': metadata['message_id']})
-
-                res = await generate_follow_ups(
-                    request,
-                    {
-                        'model': model_id,
-                        'messages': follow_up_messages,
-                        'message_id': metadata['message_id'],
-                        'chat_id': metadata['chat_id'],
-                    },
-                    user,
+                # Queue-aware skip is a per-user opt-in (default off). The
+                # admin global follow-up switch is the highest-priority off
+                # control and is re-checked inside generate_follow_ups too.
+                user_queue_skip_enabled = user_skips_follow_ups_for_queue(
+                    getattr(fresh_user, 'settings', None)
                 )
-
-                if res and isinstance(res, dict):
-                    if len(res.get('choices', [])) == 1:
-                        response_message = res.get('choices', [])[0].get('message', {})
-
-                        follow_ups_string = response_message.get('content') or response_message.get(
-                            'reasoning_content', ''
+                global_follow_up_enabled = await Config.get('task.follow_up.enable')
+                if not follow_up_launch_allowed(
+                    task_requested=True,
+                    global_enabled=global_follow_up_enabled,
+                    user_queue_skip_enabled=user_queue_skip_enabled,
+                    queue_pending=queue_pending,
+                ):
+                    log.info(
+                        'Skipping follow-up generation for chat %s message %s '
+                        '(global_enabled=%s, queue_pending=%s, queue_skip_enabled=%s)',
+                        metadata.get('chat_id'),
+                        metadata.get('message_id'),
+                        global_follow_up_enabled,
+                        queue_pending,
+                        user_queue_skip_enabled,
+                    )
+                else:
+                    follow_up_messages = list(messages)
+                    assistant_message = ctx.get('assistant_message')
+                    if not is_saved_chat_id(metadata.get('chat_id')) and assistant_message:
+                        if follow_up_messages[-1].get('role') == 'assistant' and (
+                            follow_up_messages[-1].get('id') == metadata['message_id']
+                            or get_content_from_message(follow_up_messages[-1])
+                            == get_content_from_message(assistant_message)
+                        ):
+                            follow_up_messages.pop()
+                        follow_up_messages.append(
+                            {**assistant_message, 'role': 'assistant', 'id': metadata['message_id']}
                         )
-                    else:
-                        follow_ups_string = ''
 
-                    try:
-                        follow_ups = parse_follow_ups(follow_ups_string)
-                        await event_emitter(
-                            {
-                                'type': 'chat:message:follow_ups',
-                                'data': {
-                                    'follow_ups': follow_ups,
-                                },
-                            }
-                        )
+                    res = await generate_follow_ups(
+                        request,
+                        {
+                            'model': model_id,
+                            'messages': follow_up_messages,
+                            'message_id': metadata['message_id'],
+                            'chat_id': metadata['chat_id'],
+                        },
+                        user,
+                    )
 
-                        if is_saved_chat_id(metadata.get('chat_id')):
-                            await Chats.upsert_message_to_chat_by_id_and_message_id(
-                                metadata['chat_id'],
-                                metadata['message_id'],
+                    if res and isinstance(res, dict):
+                        if len(res.get('choices', [])) == 1:
+                            response_message = res.get('choices', [])[0].get('message', {})
+
+                            follow_ups_string = response_message.get('content') or response_message.get(
+                                'reasoning_content', ''
+                            )
+                        else:
+                            follow_ups_string = ''
+
+                        try:
+                            follow_ups = parse_follow_ups(follow_ups_string)
+                            await event_emitter(
                                 {
-                                    'followUps': follow_ups,
-                                },
-                                touch=False,
+                                    'type': 'chat:message:follow_ups',
+                                    'data': {
+                                        'follow_ups': follow_ups,
+                                    },
+                                }
                             )
 
-                    except Exception as e:
-                        pass
+                            if is_saved_chat_id(metadata.get('chat_id')):
+                                await Chats.upsert_message_to_chat_by_id_and_message_id(
+                                    metadata['chat_id'],
+                                    metadata['message_id'],
+                                    {
+                                        'followUps': follow_ups,
+                                    },
+                                    touch=False,
+                                )
+
+                        except Exception as e:
+                            pass
 
             if is_saved_chat_id(metadata.get('chat_id')):  # Only update titles and tags for saved chats
                 if TASKS.TITLE_GENERATION in tasks:

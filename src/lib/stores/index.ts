@@ -356,6 +356,7 @@ type Settings = {
 	memory?: boolean;
 	autoTags?: boolean;
 	autoFollowUps?: boolean;
+	skipFollowUpsWhenQueuePending?: boolean;
 	splitLargeChunks?(body: any, splitLargeChunks: any): unknown;
 	backgroundImageUrl?: string | null;
 	landingPageMode?: string;

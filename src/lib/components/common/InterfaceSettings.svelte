@@ -42,6 +42,7 @@
 	// Addons
 	let titleAutoGenerate = true;
 	let autoFollowUps = true;
+	let skipFollowUpsWhenQueuePending = false;
 	let autoTags = true;
 
 	let responseAutoCopy = false;
@@ -330,6 +331,7 @@
 		titleAutoGenerate = currentSettings?.title?.auto ?? true;
 		autoTags = currentSettings?.autoTags ?? true;
 		autoFollowUps = currentSettings?.autoFollowUps ?? true;
+		skipFollowUpsWhenQueuePending = currentSettings?.skipFollowUpsWhenQueuePending ?? false;
 
 		highContrastMode = currentSettings?.highContrastMode ?? false;
 
@@ -1192,6 +1194,35 @@
 			</div>
 			<p class={settingDescriptionClass}>
 				{$i18n.t('settings.personal.interface.followUpAutoGeneration.description')}
+			</p>
+		</div>
+	{/if}
+
+	{#if $config?.features?.enable_follow_up_generation}
+		<div>
+			<div class={settingRowClass}>
+				<label
+					class={settingLabelClass}
+					id="skip-follow-ups-queue-label"
+					for="skip-follow-ups-queue-label-control"
+				>
+					{$i18n.t('settings.personal.interface.skipFollowUpsWhenQueuePending.label')}
+				</label>
+
+				<div class={settingControlClass}>
+					<Switch
+						ariaLabelledbyId="skip-follow-ups-queue-label"
+						tooltip={true}
+						bind:state={skipFollowUpsWhenQueuePending}
+						inherited={isDefaultSetting('skipFollowUpsWhenQueuePending')}
+						on:change={() => {
+							saveSettings({ skipFollowUpsWhenQueuePending });
+						}}
+					/>
+				</div>
+			</div>
+			<p class={settingDescriptionClass}>
+				{$i18n.t('settings.personal.interface.skipFollowUpsWhenQueuePending.description')}
 			</p>
 		</div>
 	{/if}
