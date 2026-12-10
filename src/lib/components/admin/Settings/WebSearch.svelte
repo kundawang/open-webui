@@ -82,6 +82,10 @@
 		GOOGLE_PSE_ENGINE_ID: $i18n.t('settings.admin.web.googlePseEngineId.label'),
 		BRAVE_SEARCH_API_KEY: $i18n.t('settings.admin.web.braveSearchApiKey.label'),
 		BRAVE_SEARCH_CONTEXT_TOKENS: $i18n.t('settings.admin.web.contextTokens.label'),
+		BRAVE_SEARCH_COUNTRY: $i18n.t('settings.admin.web.braveCountry.label'),
+		BRAVE_SEARCH_LANGUAGE: $i18n.t('settings.admin.web.braveLanguage.label'),
+		BRAVE_SEARCH_FRESHNESS: $i18n.t('settings.admin.web.braveFreshness.label'),
+		BRAVE_SEARCH_SNIPPET_TOKENS: $i18n.t('settings.admin.web.braveSnippetTokens.label'),
 		KAGI_SEARCH_API_KEY: $i18n.t('settings.admin.web.kagiSearchApiKey.label'),
 		MOJEEK_SEARCH_API_KEY: $i18n.t('settings.admin.web.mojeekSearchApiKey.label'),
 		BOCHA_SEARCH_API_KEY: $i18n.t('settings.admin.web.bochaSearchApiKey.label'),
@@ -615,6 +619,67 @@
 									</div>
 								</div>
 							</div>
+							<AdminSettingField
+								className="mt-1.5"
+								label={$i18n.t('settings.admin.web.braveCountry.label')}
+								forId="brave-search-country"
+								description={$i18n.t('settings.admin.web.braveCountry.description')}
+							>
+								<input
+									id="brave-search-country"
+									class={inputClass}
+									placeholder="BR"
+									maxlength="2"
+									bind:value={webConfig.BRAVE_SEARCH_COUNTRY}
+									autocomplete="off"
+								/>
+							</AdminSettingField>
+							<AdminSettingField
+								className="mt-1.5"
+								label={$i18n.t('settings.admin.web.braveLanguage.label')}
+								forId="brave-search-language"
+								description={$i18n.t('settings.admin.web.braveLanguage.description')}
+							>
+								<input
+									id="brave-search-language"
+									class={inputClass}
+									placeholder="pt-BR"
+									bind:value={webConfig.BRAVE_SEARCH_LANGUAGE}
+									autocomplete="off"
+								/>
+							</AdminSettingField>
+							<AdminSettingField
+								className="mt-1.5"
+								label={$i18n.t('settings.admin.web.braveFreshness.label')}
+								forId="brave-search-freshness"
+								description={$i18n.t('settings.admin.web.braveFreshness.description')}
+							>
+								<input
+									id="brave-search-freshness"
+									class={inputClass}
+									placeholder="pw"
+									bind:value={webConfig.BRAVE_SEARCH_FRESHNESS}
+									autocomplete="off"
+								/>
+							</AdminSettingField>
+							<AdminSettingField
+								className="mt-1.5"
+								label={$i18n.t('settings.admin.web.braveSnippetTokens.label')}
+								forId="brave-search-snippet-tokens"
+								description={$i18n.t('settings.admin.web.braveSnippetTokens.description')}
+							>
+								<input
+									id="brave-search-snippet-tokens"
+									class={inputClass}
+									type="number"
+									min="0"
+									max="32768"
+									step="1024"
+									placeholder={$i18n.t('Max tokens to retrieve (1024-32768, default 8192)')}
+									bind:value={webConfig.BRAVE_SEARCH_SNIPPET_TOKENS}
+									autocomplete="off"
+								/>
+							</AdminSettingField>
 						</div>
 					{:else if webConfig.WEB_SEARCH_ENGINE === 'kagi'}
 						<div class="mb-2.5 flex w-full flex-col">

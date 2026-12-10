@@ -1228,6 +1228,15 @@ BRAVE_SEARCH_API_KEY = os.getenv('BRAVE_SEARCH_API_KEY', '')
 
 BRAVE_SEARCH_CONTEXT_TOKENS = int(os.getenv('BRAVE_SEARCH_CONTEXT_TOKENS', '8192'))
 
+BRAVE_SEARCH_COUNTRY = os.getenv('BRAVE_SEARCH_COUNTRY', '')
+
+BRAVE_SEARCH_LANGUAGE = os.getenv('BRAVE_SEARCH_LANGUAGE', '')
+
+BRAVE_SEARCH_FRESHNESS = os.getenv('BRAVE_SEARCH_FRESHNESS', '')
+
+# 0 means "unset": no per-result snippet cap is sent to Brave.
+BRAVE_SEARCH_SNIPPET_TOKENS = int(os.getenv('BRAVE_SEARCH_SNIPPET_TOKENS', '0'))
+
 KAGI_SEARCH_API_KEY = os.getenv('KAGI_SEARCH_API_KEY', '')
 
 MOJEEK_SEARCH_API_KEY = os.getenv('MOJEEK_SEARCH_API_KEY', '')
@@ -3116,6 +3125,10 @@ DEFAULT_CONFIG = {
     'web.search.google_pse_engine_id': GOOGLE_PSE_ENGINE_ID,
     'web.search.brave_search_api_key': BRAVE_SEARCH_API_KEY,
     'web.search.brave_search_context_tokens': BRAVE_SEARCH_CONTEXT_TOKENS,
+    'web.search.brave_search_country': BRAVE_SEARCH_COUNTRY,
+    'web.search.brave_search_language': BRAVE_SEARCH_LANGUAGE,
+    'web.search.brave_search_freshness': BRAVE_SEARCH_FRESHNESS,
+    'web.search.brave_search_snippet_tokens': BRAVE_SEARCH_SNIPPET_TOKENS,
     'web.search.kagi_search_api_key': KAGI_SEARCH_API_KEY,
     'web.search.mojeek_search_api_key': MOJEEK_SEARCH_API_KEY,
     'web.search.bocha_search_api_key': BOCHA_SEARCH_API_KEY,

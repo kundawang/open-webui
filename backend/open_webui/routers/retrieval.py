@@ -249,6 +249,10 @@ RETRIEVAL_CONFIG_KEYS = {
     'BOCHA_SEARCH_API_KEY': 'web.search.bocha_search_api_key',
     'BRAVE_SEARCH_API_KEY': 'web.search.brave_search_api_key',
     'BRAVE_SEARCH_CONTEXT_TOKENS': 'web.search.brave_search_context_tokens',
+    'BRAVE_SEARCH_COUNTRY': 'web.search.brave_search_country',
+    'BRAVE_SEARCH_LANGUAGE': 'web.search.brave_search_language',
+    'BRAVE_SEARCH_FRESHNESS': 'web.search.brave_search_freshness',
+    'BRAVE_SEARCH_SNIPPET_TOKENS': 'web.search.brave_search_snippet_tokens',
     'BYPASS_EMBEDDING_AND_RETRIEVAL': 'rag.bypass_embedding_and_retrieval',
     'BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL': 'web.search.bypass_embedding_and_retrieval',
     'BYPASS_WEB_SEARCH_WEB_LOADER': 'web.search.bypass_web_loader',
@@ -717,6 +721,10 @@ async def get_rag_config(request: Request, user=Depends(get_admin_user)):
             'GOOGLE_PSE_ENGINE_ID': config['web.search.google_pse_engine_id'],
             'BRAVE_SEARCH_API_KEY': config['web.search.brave_search_api_key'],
             'BRAVE_SEARCH_CONTEXT_TOKENS': config['web.search.brave_search_context_tokens'],
+            'BRAVE_SEARCH_COUNTRY': config['web.search.brave_search_country'],
+            'BRAVE_SEARCH_LANGUAGE': config['web.search.brave_search_language'],
+            'BRAVE_SEARCH_FRESHNESS': config['web.search.brave_search_freshness'],
+            'BRAVE_SEARCH_SNIPPET_TOKENS': config['web.search.brave_search_snippet_tokens'],
             'KAGI_SEARCH_API_KEY': config['web.search.kagi_search_api_key'],
             'MOJEEK_SEARCH_API_KEY': config['web.search.mojeek_search_api_key'],
             'BOCHA_SEARCH_API_KEY': config['web.search.bocha_search_api_key'],
@@ -801,6 +809,10 @@ class WebConfig(BaseModel):
     GOOGLE_PSE_ENGINE_ID: str | None = None
     BRAVE_SEARCH_API_KEY: str | None = None
     BRAVE_SEARCH_CONTEXT_TOKENS: int | None = None
+    BRAVE_SEARCH_COUNTRY: str | None = None
+    BRAVE_SEARCH_LANGUAGE: str | None = None
+    BRAVE_SEARCH_FRESHNESS: str | None = None
+    BRAVE_SEARCH_SNIPPET_TOKENS: int | None = None
     KAGI_SEARCH_API_KEY: str | None = None
     MOJEEK_SEARCH_API_KEY: str | None = None
     BOCHA_SEARCH_API_KEY: str | None = None
@@ -1071,11 +1083,24 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
         config['rag.enable_hybrid_search'] = False
 
     if form_data.web is not None:
+        # Text fields that mean "unset" when blank; keeps the outbound Brave
+        # request in its original shape when nothing is configured.
+        brave_optional_text_fields = {
+            'BRAVE_SEARCH_COUNTRY',
+            'BRAVE_SEARCH_LANGUAGE',
+            'BRAVE_SEARCH_FRESHNESS',
+        }
         for field, value in form_data.web.model_dump(exclude_unset=True).items():
             if field == 'YOUTUBE_LOADER_TRANSLATION':
                 request.app.state.YOUTUBE_LOADER_TRANSLATION = value
             elif field == 'BRAVE_SEARCH_CONTEXT_TOKENS' and value is None:
                 continue
+            elif field in brave_optional_text_fields and value is not None:
+                updates[RETRIEVAL_CONFIG_KEYS[field]] = value.strip()
+            elif field == 'BRAVE_SEARCH_SNIPPET_TOKENS':
+                # None and 0 both mean "no snippet cap"; validation against the
+                # total token budget happens in the search function.
+                updates[RETRIEVAL_CONFIG_KEYS[field]] = value or 0
             else:
                 updates[RETRIEVAL_CONFIG_KEYS[field]] = value
         config.update(updates)
@@ -1184,6 +1209,10 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
             'GOOGLE_PSE_ENGINE_ID': config['web.search.google_pse_engine_id'],
             'BRAVE_SEARCH_API_KEY': config['web.search.brave_search_api_key'],
             'BRAVE_SEARCH_CONTEXT_TOKENS': config['web.search.brave_search_context_tokens'],
+            'BRAVE_SEARCH_COUNTRY': config['web.search.brave_search_country'],
+            'BRAVE_SEARCH_LANGUAGE': config['web.search.brave_search_language'],
+            'BRAVE_SEARCH_FRESHNESS': config['web.search.brave_search_freshness'],
+            'BRAVE_SEARCH_SNIPPET_TOKENS': config['web.search.brave_search_snippet_tokens'],
             'KAGI_SEARCH_API_KEY': config['web.search.kagi_search_api_key'],
             'MOJEEK_SEARCH_API_KEY': config['web.search.mojeek_search_api_key'],
             'BOCHA_SEARCH_API_KEY': config['web.search.bocha_search_api_key'],
@@ -2367,6 +2396,10 @@ async def search_web(
                 config['web.search.result_count'],
                 config['web.search.domain.filter_list'],
                 config['web.search.brave_search_context_tokens'],
+                config['web.search.brave_search_country'] or None,
+                config['web.search.brave_search_language'] or None,
+                config['web.search.brave_search_freshness'] or None,
+                config['web.search.brave_search_snippet_tokens'] or None,
             )
         else:
             raise Exception('No BRAVE_SEARCH_API_KEY found in environment variables')
