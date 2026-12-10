@@ -13,6 +13,10 @@ from open_webui.routers.ollama import (
     embed as ollama_embed,
 )
 from open_webui.routers.openai import embeddings as openai_embeddings
+from open_webui.utils.embedding_filters import (
+    bypass_embedding_filters,
+    run_embedding_filter_cycle,
+)
 from open_webui.utils.models import check_model_access, add_tether_model
 from open_webui.utils.payload import convert_embed_payload_openai_to_ollama
 from open_webui.utils.response import convert_embedding_response_ollama_to_openai
@@ -74,8 +78,26 @@ async def generate_embeddings(
         return convert_embedding_response_ollama_to_openai(response)
 
     # Default: OpenAI or compatible backend
-    return await openai_embeddings(
+    # The function-level bypass flag (e.g. BYPASS_MODEL_ACCESS_CONTROL) and the
+    # request.state one both honor the explicit "skip filters" contract.
+    state_bypass = getattr(request.state, 'bypass_filter', False)
+    if bypass_filter or bypass_embedding_filters(request, user) or state_bypass:
+        # Internal/system calls and explicit bypass paths keep their original
+        # contract: no filters in the loop, no extra usage record.
+        return await openai_embeddings(
+            request=request,
+            form_data=form_data,
+            user=user,
+        )
+
+    # User-initiated embedding: run the same authorized inlet/outlet filter
+    # lifecycle chat requests use. The inlet sees the OpenAI-style payload
+    # (and may reject it or adjust allow-listed metadata) before the provider
+    # exchange; the outlet reconciles the provider's usage exactly once.
+    return await run_embedding_filter_cycle(
         request=request,
-        form_data=form_data,
+        model_info=model,
+        body=form_data,
         user=user,
+        provider_call=lambda body: openai_embeddings(request=request, form_data=body, user=user),
     )

@@ -1580,6 +1580,8 @@ async def save_docs_to_vector_db(
             ),
             enable_async=config['rag.enable_async_embedding'],
             concurrent_requests=config['rag.embedding_concurrent_requests'],
+            request=request,
+            user=user,
         )
 
         batch_size = config['rag.embedding_batch_size']
@@ -2855,7 +2857,7 @@ async def query_doc_handler(
                 collection_result=None,
                 query=form_data.query,
                 embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
-                    query, prefix=prefix, user=user
+                    query, prefix=prefix, user=user, request=request
                 ),
                 k=form_data.k if form_data.k else config['rag.top_k'],
                 reranking_function=(
@@ -2873,7 +2875,7 @@ async def query_doc_handler(
             )
         else:
             query_embedding = await request.app.state.EMBEDDING_FUNCTION(
-                form_data.query, prefix=config['rag.embedding_query_prefix'], user=user
+                form_data.query, prefix=config['rag.embedding_query_prefix'], user=user, request=request
             )
             # query_doc wraps a blocking get_vector_db_client().search call;
             # offload so the request's event loop stays responsive.
@@ -2920,7 +2922,7 @@ async def query_collection_handler(
                 collection_names=form_data.collection_names,
                 queries=[form_data.query],
                 embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
-                    query, prefix=prefix, user=user
+                    query, prefix=prefix, user=user, request=request
                 ),
                 k=form_data.k if form_data.k else config['rag.top_k'],
                 reranking_function=(
@@ -2947,7 +2949,7 @@ async def query_collection_handler(
                 collection_names=form_data.collection_names,
                 queries=[form_data.query],
                 embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
-                    query, prefix=prefix, user=user
+                    query, prefix=prefix, user=user, request=request
                 ),
                 k=form_data.k if form_data.k else config['rag.top_k'],
                 user=user,

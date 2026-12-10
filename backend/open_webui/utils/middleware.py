@@ -1819,7 +1819,7 @@ async def chat_completion_files_handler(
                 items=files,
                 queries=queries,
                 embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
-                    query, prefix=prefix, user=user
+                    query, prefix=prefix, user=user, request=request
                 ),
                 k=rag_config.get('rag.top_k'),
                 reranking_function=(

@@ -627,7 +627,16 @@ async def retrieve_external_knowledge_for_connection(
     if not retrieve:
         raise RuntimeError(f'Unsupported external knowledge provider: {connection.get("provider")}')
 
-    embedding_function = getattr(request.app.state, 'EMBEDDING_FUNCTION', None)
+    raw_embedding_function = getattr(request.app.state, 'EMBEDDING_FUNCTION', None)
+
+    def embedding_function(query, prefix=None):
+        # External vector stores embed the query with the user-initiated
+        # embedding model; carry the request/user so the filter lifecycle and
+        # usage accounting apply just like the internal RAG path.
+        if raw_embedding_function is None:
+            return None
+        return raw_embedding_function(query, prefix=prefix, user=user, request=request)
+
     query_chunks = await asyncio.gather(
         *(retrieve(connection, auth_config, knowledge, query, count, embedding_function) for query in queries)
     )

@@ -204,7 +204,9 @@ async def get_leaderboard(
     if query and query.strip():
         if USE_SLIM:
             tags = list({tag for feedback in feedbacks for tag in (feedback.data or {}).get('tags', [])})
-            embeddings = await request.app.state.EMBEDDING_FUNCTION([query.strip(), *tags], user=user)
+            embeddings = await request.app.state.EMBEDDING_FUNCTION(
+                [query.strip(), *tags], user=user, request=request
+            )
             scores = cosine_similarity(embeddings[0], embeddings[1:])
             tag_scores = dict(zip(tags, scores.tolist()))
             similarities = {

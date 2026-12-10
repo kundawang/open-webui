@@ -447,7 +447,8 @@ async def search_tools_with_embeddings(query: str, candidates: dict[str, dict], 
         state.tool_search_embedding_cache = cache_state
     cache = cache_state['vectors']
     query_vector = validate_embedding_vectors(
-        await embedding_function([query], prefix=config['rag.embedding_query_prefix'], user=user), 1
+        await embedding_function([query], prefix=config['rag.embedding_query_prefix'], user=user, request=request),
+        1,
     )
     names = sorted(candidates)
     vectors = {}
@@ -462,7 +463,9 @@ async def search_tools_with_embeddings(query: str, candidates: dict[str, dict], 
             missing[name] = (key, text)
     if missing:
         embedded = validate_embedding_vectors(
-            await embedding_function([text for _, text in missing.values()], prefix=content_prefix, user=user),
+            await embedding_function(
+                [text for _, text in missing.values()], prefix=content_prefix, user=user, request=request
+            ),
             len(missing),
             query_vector.shape[1],
         )

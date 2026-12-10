@@ -141,6 +141,7 @@ async def reindex_memory_vectors_for_user(
         [memory_vector_text(memory.content, memory.path) for memory in memories],
         prefix=await Config.get('rag.embedding_content_prefix'),
         user=user,
+        request=request,
     )
 
     await ASYNC_VECTOR_DB_CLIENT.upsert(
@@ -198,6 +199,7 @@ async def add_memory(
         memory_vector_text(memory.content, memory.path),
         prefix=await Config.get('rag.embedding_content_prefix'),
         user=user,
+        request=request,
     )
 
     await upsert_memory_vectors_or_reindex(
@@ -263,6 +265,7 @@ async def update_memories(
                     memory_vector_text(memory.content, memory.path),
                     prefix=content_prefix,
                     user=user,
+                    request=request,
                 )
                 upsert_items.append(
                     {
@@ -334,7 +337,7 @@ async def query_memory(
         raise HTTPException(status_code=404, detail='No memories found for user')
 
     vector = await request.app.state.EMBEDDING_FUNCTION(
-        form_data.content, prefix=await Config.get('rag.embedding_query_prefix'), user=user
+        form_data.content, prefix=await Config.get('rag.embedding_query_prefix'), user=user, request=request
     )
 
     results = await ASYNC_VECTOR_DB_CLIENT.search(
@@ -554,6 +557,7 @@ async def update_memory_by_id(
             memory_vector_text(memory.content, memory.path),
             prefix=await Config.get('rag.embedding_content_prefix'),
             user=user,
+            request=request,
         )
 
         await upsert_memory_vectors_or_reindex(

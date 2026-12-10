@@ -96,12 +96,19 @@ async def embed_knowledge_base_metadata(
     knowledge_base_id: str,
     name: str,
     description: str,
+    user=None,
 ) -> bool:
     """Generate and store embedding for knowledge base."""
     try:
         content = f'{name}\n\n{description}' if description else name
+        # request is always forwarded; the lifecycle itself bypasses when user
+        # is None (system/maintenance), so user-initiated calls get the full
+        # inlet/outlet contract while internal ones keep the direct path.
         embedding = await request.app.state.EMBEDDING_FUNCTION(
-            content, prefix=await Config.get('rag.embedding_content_prefix')
+            content,
+            prefix=await Config.get('rag.embedding_content_prefix'),
+            user=user,
+            request=request,
         )
         await ASYNC_VECTOR_DB_CLIENT.upsert(
             collection_name=KNOWLEDGE_BASES_COLLECTION,
@@ -349,6 +356,7 @@ async def create_new_knowledge(
             knowledge.id,
             knowledge.name,
             knowledge.description,
+            user=user,
         )
         await publish_event(
             request,
@@ -500,7 +508,7 @@ async def reindex_knowledge_base_metadata_embeddings(
 
     success_count = 0
     for kb in knowledge_bases:
-        if await embed_knowledge_base_metadata(request, kb.id, kb.name, kb.description):
+        if await embed_knowledge_base_metadata(request, kb.id, kb.name, kb.description, user=user):
             success_count += 1
 
     log.info('Embedding reindex complete: %s/%s', success_count, len(knowledge_bases))
@@ -990,7 +998,7 @@ async def create_external_knowledge(
 
     meta = _get_external_knowledge_meta(connection, source)
     knowledge = await Knowledges.update_knowledge_meta_by_id(knowledge.id, meta, db=db)
-    await embed_knowledge_base_metadata(request, knowledge.id, knowledge.name, knowledge.description)
+    await embed_knowledge_base_metadata(request, knowledge.id, knowledge.name, knowledge.description, user=user)
     return knowledge
 
 
@@ -1045,7 +1053,7 @@ async def create_external_knowledge_source(
 
     meta = _get_external_knowledge_meta(connection, source)
     knowledge = await Knowledges.update_knowledge_meta_by_id(knowledge.id, meta, db=db)
-    await embed_knowledge_base_metadata(request, knowledge.id, knowledge.name, knowledge.description)
+    await embed_knowledge_base_metadata(request, knowledge.id, knowledge.name, knowledge.description, user=user)
     return knowledge
 
 
@@ -1107,7 +1115,7 @@ async def update_external_knowledge_source(
         await _set_external_connections(connections)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_MESSAGES.DEFAULT())
 
-    await embed_knowledge_base_metadata(request, id, updated.name, updated.description)
+    await embed_knowledge_base_metadata(request, id, updated.name, updated.description, user=user)
     return updated
 
 
@@ -1208,6 +1216,7 @@ async def update_knowledge_by_id(
             knowledge.id,
             knowledge.name,
             knowledge.description,
+            user=user,
         )
         response = KnowledgeFilesResponse(
             **knowledge.model_dump(),
