@@ -102,7 +102,12 @@
 		documentIdField: 'id',
 		tableName: 'document_chunk',
 		collectionField: 'collection_name',
-		testQuery: ''
+		testQuery: '',
+		// Per-collection opt-in dense + BM25 sparse hybrid first-stage retrieval (Qdrant).
+		hybridEnabled: false,
+		sparseVectorField: 'bm25',
+		rrfK: 60,
+		sparseTimeout: 10
 	};
 
 	$: textSearch = TEXT_SEARCH_PROVIDERS.includes(sourceForm.provider);
@@ -154,7 +159,11 @@
 			dbName: '',
 			sourceName: '',
 			testQuery: '',
-			...schemaDefaults(DEFAULT_PROVIDER)
+			...schemaDefaults(DEFAULT_PROVIDER),
+			hybridEnabled: false,
+			sparseVectorField: 'bm25',
+			rrfK: 60,
+			sparseTimeout: 10
 		};
 		accessGrants = [];
 		testResult = null;
@@ -216,7 +225,11 @@
 			metadataField: sourceConfig.metadata_field ?? defaults.metadataField,
 			documentIdField: sourceConfig.document_id_field ?? defaults.documentIdField,
 			tableName: sourceConfig.table_name ?? defaults.tableName,
-			collectionField: sourceConfig.collection_field ?? defaults.collectionField
+			collectionField: sourceConfig.collection_field ?? defaults.collectionField,
+			hybridEnabled: sourceConfig.hybrid_enabled === true,
+			sparseVectorField: sourceConfig.sparse_vector_field ?? 'bm25',
+			rrfK: sourceConfig.rrf_k ?? 60,
+			sparseTimeout: sourceConfig.sparse_timeout ?? 10
 		};
 		storeIds = Array.isArray(sourceConfig.vector_store_ids)
 			? sourceConfig.vector_store_ids
@@ -306,7 +319,7 @@
 			};
 		}
 
-		const config: Record<string, string> = {
+		const config: Record<string, any> = {
 			content_field: sourceForm.contentField.trim(),
 			...(sourceForm.vectorField.trim() ? { vector_field: sourceForm.vectorField.trim() } : {}),
 			...(sourceForm.metadataField.trim()
@@ -320,6 +333,16 @@
 		if (sourceForm.provider === 'pgvector') {
 			config.table_name = sourceForm.tableName.trim();
 			config.collection_field = sourceForm.collectionField.trim();
+		}
+
+		if (sourceForm.provider === 'qdrant' && sourceForm.hybridEnabled) {
+			// Opt-in dense + BM25 sparse RRF first stage; the backend degrades to the
+			// dense path when the sparse index/branch is unavailable.
+			config.hybrid_enabled = true;
+			config.sparse_vector_field = sourceForm.sparseVectorField.trim();
+			config.fusion = 'rrf';
+			config.rrf_k = Number(sourceForm.rrfK) || 60;
+			config.sparse_timeout = Number(sourceForm.sparseTimeout) || 10;
 		}
 
 		return {
@@ -336,7 +359,10 @@
 			(!!sourceForm.contentField.trim() &&
 				(sourceForm.provider === 'qdrant' || !!sourceForm.vectorField.trim()) &&
 				(sourceForm.provider !== 'pgvector' ||
-					(!!sourceForm.tableName.trim() && !!sourceForm.collectionField.trim())))) &&
+					(!!sourceForm.tableName.trim() && !!sourceForm.collectionField.trim())) &&
+				(sourceForm.provider !== 'qdrant' ||
+					!sourceForm.hybridEnabled ||
+					!!sourceForm.sparseVectorField.trim()))) &&
 		!!sourceForm.testQuery.trim();
 
 	const sourceFormIsValid = () => !!sourceForm.name.trim() && testFormIsValid();
@@ -987,6 +1013,98 @@
 									</div>
 								</div>
 							</div>
+
+							{#if sourceForm.provider === 'qdrant'}
+								<div
+									class="mt-2 rounded-lg border border-base-200 bg-base-50/40 p-2.5 dark:border-base-700/60 dark:bg-base-850/30"
+								>
+									<div class="flex items-start justify-between gap-2">
+										<div class="flex flex-col gap-0.5">
+											<label
+												class="text-xs font-medium text-base-700 dark:text-base-200"
+												for="external-source-hybrid"
+												>{$i18n.t('Hybrid retrieval (dense + BM25)')}</label
+											>
+											<span class="text-[0.6875rem] leading-snug text-base-500">
+												{$i18n.t(
+													'Fuse the dense vector route with a BM25 sparse route using RRF, so exact codes like ERR-042 outrank semantic look-alikes. Falls back to dense-only when the sparse index is missing or the sparse branch times out.'
+												)}
+											</span>
+										</div>
+										<Switch
+											id="external-source-hybrid"
+											bind:state={sourceForm.hybridEnabled}
+											on:change={markUntested}
+											ariaLabel={$i18n.t('Hybrid retrieval (dense + BM25)')}
+										/>
+									</div>
+
+									{#if sourceForm.hybridEnabled}
+										<div class="mt-2 flex gap-2">
+											<div class="flex flex-1 flex-col">
+												<div class="mb-0.5 flex justify-between">
+													<label
+														class="text-xs text-base-500"
+														for="external-source-sparse-field"
+														>{$i18n.t('Sparse Vector Field')}</label
+													>
+												</div>
+												<div class="flex flex-1 items-center">
+													<input
+														id="external-source-sparse-field"
+														class="w-full bg-transparent text-sm outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700"
+														bind:value={sourceForm.sparseVectorField}
+														on:input={markUntested}
+														placeholder="bm25"
+														required
+													/>
+												</div>
+											</div>
+
+											<div class="flex w-24 flex-col">
+												<div class="mb-0.5 flex justify-between">
+													<label class="text-xs text-base-500" for="external-source-rrf-k"
+														>RRF k</label
+													>
+												</div>
+												<div class="flex flex-1 items-center">
+													<input
+														id="external-source-rrf-k"
+														type="number"
+														min="1"
+														max="100000"
+														class="w-full bg-transparent text-sm outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700"
+														bind:value={sourceForm.rrfK}
+														on:input={markUntested}
+													/>
+												</div>
+											</div>
+
+											<div class="flex w-28 flex-col">
+												<div class="mb-0.5 flex justify-between">
+													<label
+														class="text-xs text-base-500"
+														for="external-source-sparse-timeout"
+														>{$i18n.t('Sparse timeout (s)')}</label
+													>
+												</div>
+												<div class="flex flex-1 items-center">
+													<input
+														id="external-source-sparse-timeout"
+														type="number"
+														min="0.1"
+														max="120"
+														step="0.1"
+														class="w-full bg-transparent text-sm outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700"
+														bind:value={sourceForm.sparseTimeout}
+														on:input={markUntested}
+													/>
+												</div>
+											</div>
+										</div>
+									{/if}
+								</div>
+							{/if}
 						{/if}
 
 						{#if connectionMode}

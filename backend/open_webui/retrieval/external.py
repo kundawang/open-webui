@@ -10,6 +10,13 @@ import aiohttp
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL
 from open_webui.models.config import Config
 from open_webui.models.knowledge import KnowledgeModel
+from open_webui.retrieval.qdrant_hybrid import (
+    QdrantHybridConfig,
+    RouteHit,
+    build_qdrant_sparse_query,
+    classify_sparse_failure,
+    reciprocal_rank_fuse,
+)
 from open_webui.utils.session_pool import get_session
 
 log = logging.getLogger(__name__)
@@ -59,12 +66,16 @@ def _normalize_result(result: dict, mapping: dict, knowledge: KnowledgeModel, di
         {
             'name': title or metadata.get('name') or source_name,
             'source': source_name,
-            'url': url,
             'knowledge_id': knowledge.id,
             'knowledge_name': knowledge.name,
             'external': True,
         }
     )
+    # An explicitly mapped citation URL wins; otherwise keep a URL already carried in the
+    # payload metadata (e.g. a Qdrant point's payload.metadata.url) instead of clobbering
+    # the citable source with the None produced by a top-level lookup.
+    if url is not None:
+        metadata['url'] = url
     # external results are not Open WebUI files, even when the payload carries a file_id
     metadata.pop('file_id', None)
     if page is not None:
@@ -97,6 +108,145 @@ def _safe_identifier(value: str, label: str) -> str:
     return value
 
 
+def _qdrant_source_mapping(source_config: dict) -> dict:
+    """Field paths used to normalize Qdrant points, including citable payload fields."""
+    return {
+        'content_field': source_config.get('content_field') or 'payload.text',
+        'metadata_field': source_config.get('metadata_field') or 'payload.metadata',
+        'document_id_field': source_config.get('document_id_field') or 'id',
+        'score_field': 'score',
+        # Citation fields commonly live inside the Qdrant payload metadata; map them so
+        # the merged fragments keep their citable source/title/url/page identity.
+        'title_field': source_config.get('title_field') or 'payload.metadata.title',
+        'source_field': source_config.get('source_field') or 'payload.metadata.source',
+        'url_field': source_config.get('url_field') or 'payload.metadata.url',
+        'page_field': source_config.get('page_field') or 'payload.metadata.page',
+    }
+
+
+def _qdrant_route_hit(point, mapping: dict, knowledge: KnowledgeModel, route: str, rank: int) -> RouteHit:
+    # The point id is the chunk's stable identity; _normalize_result maps it into
+    # metadata.document_id and preserves the payload's citable source/url fields.
+    chunk = _normalize_result(point.model_dump(), mapping, knowledge, distance=point.score)
+    return RouteHit(
+        identity=str(point.id),
+        chunk=chunk,
+        rank=rank,
+        score=float(getattr(point, 'score', 0.0) or 0.0),
+        route=route,
+    )
+
+
+def _qdrant_route_hits(points, mapping: dict, knowledge: KnowledgeModel, route: str) -> list[RouteHit]:
+    return [
+        _qdrant_route_hit(point, mapping, knowledge, route, index)
+        for index, point in enumerate(points or [])
+    ]
+
+
+def _stamp_chunk_metadata(chunk: dict, **markers: Any) -> dict:
+    metadata = chunk.setdefault('metadata', {})
+    metadata.update(markers)
+    return chunk
+
+
+def _merge_qdrant_hybrid_chunks(
+    dense_hits: list[RouteHit],
+    sparse_hits: list[RouteHit],
+    hybrid: QdrantHybridConfig,
+    count: int,
+    fallback_reason: Optional[str],
+) -> tuple[list[dict], str]:
+    """Fuse the two routes by point identity and stamp provenance markers.
+
+    Returns the ordered chunks (already cut to ``count``) and a log mode string. When the
+    sparse route produced no usable hits the dense order is returned unchanged apart from
+    retrieval markers.
+    """
+    if sparse_hits:
+        # RRF merges by point identity; overlapping chunks collapse to one fragment with
+        # the dense normalization (same payload) and a fused rank.
+        fused = reciprocal_rank_fuse([dense_hits, sparse_hits], rrf_k=hybrid.rrf_k)
+        chunks = [
+            _stamp_chunk_metadata(
+                dict(entry.chunk),
+                retrieval_mode='hybrid_rrf',
+                hybrid_rrf_score=round(entry.rrf_score, 8),
+                hybrid_routes='+'.join(entry.routes),
+            )
+            for entry in fused[:count]
+        ]
+        return chunks, 'hybrid_rrf'
+
+    chunks = []
+    for hit in dense_hits[:count]:
+        markers: dict[str, Any] = {'retrieval_mode': 'dense'}
+        if fallback_reason is not None:
+            markers['hybrid_fallback_reason'] = fallback_reason
+        chunks.append(_stamp_chunk_metadata(dict(hit.chunk), **markers))
+    mode = f'dense_fallback:{fallback_reason}' if fallback_reason is not None else 'dense'
+    return chunks, mode
+
+
+def _record_qdrant_sparse_failure(collection_name: str, sparse_field: Optional[str], exc: BaseException) -> str:
+    reason = classify_sparse_failure(exc)
+    log.warning(
+        'External Qdrant BM25 sparse branch failed for collection %s field=%s reason=%s; '
+        'degrading to dense-only ranking',
+        collection_name,
+        sparse_field,
+        reason,
+    )
+    log.debug('External Qdrant sparse branch traceback', exc_info=exc)
+    return reason
+
+
+async def _run_qdrant_hybrid_routes(
+    client,
+    collection_name: str,
+    vector: list[float],
+    vector_field: Optional[str],
+    sparse_query,
+    sparse_field: str,
+    count: int,
+    sparse_timeout: float,
+) -> tuple[Any, Any]:
+    """Run the dense and BM25-sparse first-stage routes concurrently.
+
+    Both outcomes are returned via ``gather(return_exceptions=True)`` so the caller can
+    apply the dense-primary / sparse-best-effort policy. The sparse route is bounded by
+    its own timeout; a timeout abandons that branch without blocking the dense route.
+    """
+
+    def _dense_search():
+        return client.query_points(
+            collection_name=collection_name,
+            query=vector,
+            using=vector_field,
+            limit=count,
+        )
+
+    def _sparse_search():
+        return client.query_points(
+            collection_name=collection_name,
+            query=sparse_query,
+            using=sparse_field,
+            limit=count,
+        )
+
+    async def _sparse_search_with_timeout():
+        return await asyncio.wait_for(
+            asyncio.to_thread(_sparse_search),
+            timeout=sparse_timeout,
+        )
+
+    return await asyncio.gather(
+        asyncio.to_thread(_dense_search),
+        _sparse_search_with_timeout(),
+        return_exceptions=True,
+    )
+
+
 async def _retrieve_qdrant(connection, auth_config, knowledge, query, count, embedding_function) -> list[dict]:
     try:
         from qdrant_client import QdrantClient
@@ -115,14 +265,21 @@ async def _retrieve_qdrant(connection, auth_config, knowledge, query, count, emb
     source_config = _source_config(knowledge)
     vector_field = source_config.get('vector_field') or None
 
+    # Per-collection opt-in: absent/false keeps the original dense-only first stage.
+    hybrid = QdrantHybridConfig.from_source_config(source_config)
+
     vector = await embedding_function(query, prefix=await Config.get('rag.embedding_query_prefix'))
 
-    def _search():
-        client = QdrantClient(
-            url=connection.get('endpoint'),
-            api_key=(auth_config or {}).get('api_key'),
-            timeout=config.get('timeout') or 30,
-        )
+    # External Qdrant collections are addressed by their raw name; unlike the built-in
+    # vector DB they are not prefixed with QDRANT_COLLECTION_PREFIX.
+    client = QdrantClient(
+        url=connection.get('endpoint'),
+        api_key=(auth_config or {}).get('api_key'),
+        timeout=config.get('timeout') or 30,
+    )
+    mapping = _qdrant_source_mapping(source_config)
+
+    def _dense_search():
         return client.query_points(
             collection_name=collection_name,
             query=vector,
@@ -130,18 +287,76 @@ async def _retrieve_qdrant(connection, auth_config, knowledge, query, count, emb
             limit=count,
         )
 
-    response = await asyncio.to_thread(_search)
-    mapping = {
-        'content_field': source_config.get('content_field') or 'payload.text',
-        'metadata_field': source_config.get('metadata_field') or 'payload.metadata',
-        'document_id_field': source_config.get('document_id_field') or 'id',
-        'score_field': 'score',
-    }
+    # Default path (hybrid disabled or misconfigured): one dense call, original output.
+    if not hybrid.enabled or hybrid.config_error is not None:
+        if hybrid.config_error is not None:
+            log.warning(
+                'External Qdrant hybrid config for collection %s is unusable (%s); '
+                'falling back to the dense-only path',
+                collection_name,
+                hybrid.config_error,
+            )
+        response = await asyncio.to_thread(_dense_search)
+        return [
+            _normalize_result(point.model_dump(), mapping, knowledge, distance=point.score)
+            for point in response.points
+        ]
 
-    normalized = []
-    for point in response.points:
-        normalized.append(_normalize_result(point.model_dump(), mapping, knowledge, distance=point.score))
-    return normalized
+    sparse_field = hybrid.sparse_vector_field
+    sparse_query = build_qdrant_sparse_query(query)
+
+    started_at = time.monotonic()
+    dense_outcome, sparse_outcome = await _run_qdrant_hybrid_routes(
+        client,
+        collection_name,
+        vector,
+        vector_field,
+        sparse_query,
+        sparse_field,
+        count,
+        hybrid.sparse_timeout,
+    )
+
+    # Dense is the primary route and preserves the original failure behavior: a dense
+    # failure still surfaces as an error to the caller.
+    if isinstance(dense_outcome, BaseException):
+        raise dense_outcome
+
+    dense_hits = _qdrant_route_hits(getattr(dense_outcome, 'points', None), mapping, knowledge, 'dense')
+
+    # The sparse route is best-effort. No sparse index (unknown named vector), timeout or
+    # any other failure follows the explicit degrade policy: dense-only ranking.
+    fallback_reason: Optional[str] = None
+    sparse_hits: list[RouteHit] = []
+    if isinstance(sparse_outcome, BaseException):
+        fallback_reason = _record_qdrant_sparse_failure(collection_name, sparse_field, sparse_outcome)
+    else:
+        sparse_hits = _qdrant_route_hits(getattr(sparse_outcome, 'points', None), mapping, knowledge, 'sparse')
+        if not sparse_hits:
+            log.info(
+                'External Qdrant sparse branch returned no hits for collection %s field=%s; '
+                'dense ranking stands',
+                collection_name,
+                sparse_field,
+            )
+
+    chunks, mode = _merge_qdrant_hybrid_chunks(dense_hits, sparse_hits, hybrid, count, fallback_reason)
+
+    log.info(
+        'external_qdrant_hybrid_retrieval knowledge_id=%s collection=%s sparse_field=%s '
+        'fusion=%s rrf_k=%s dense_hits=%s sparse_hits=%s returned=%s mode=%s latency_ms=%s',
+        knowledge.id,
+        collection_name,
+        sparse_field,
+        hybrid.fusion,
+        hybrid.rrf_k,
+        len(dense_hits),
+        len(sparse_hits),
+        len(chunks),
+        mode,
+        round((time.monotonic() - started_at) * 1000),
+    )
+    return chunks
 
 
 async def _retrieve_milvus(connection, auth_config, knowledge, query, count, embedding_function) -> list[dict]:

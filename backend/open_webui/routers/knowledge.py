@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
+import re
 import time
 import uuid
 import zipfile
-from typing import List, Optional
+from typing import Any, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -614,6 +616,27 @@ def _get_external_auth_config(provider: str, incoming: Optional[dict], existing:
     return existing if incoming is None else incoming or {}
 
 
+def _external_source_allowed_config_keys(provider: str) -> set[str]:
+    """Config keys accepted per external vector provider (unknown keys are dropped)."""
+    allowed_keys = {'content_field', 'metadata_field', 'document_id_field'}
+    if provider in {'qdrant', 'milvus'}:
+        allowed_keys.add('vector_field')
+    if provider == 'qdrant':
+        # Per-collection opt-in dense + BM25 sparse hybrid first-stage retrieval.
+        allowed_keys.update(
+            {
+                'hybrid_enabled',
+                'sparse_vector_field',
+                'fusion',
+                'rrf_k',
+                'sparse_timeout',
+            }
+        )
+    if provider == 'pgvector':
+        allowed_keys.update({'table_name', 'collection_field', 'vector_field'})
+    return allowed_keys
+
+
 def _get_normalized_external_source(source: ExternalKnowledgeSourceForm, provider: str) -> ExternalKnowledgeSourceForm:
     source.type = (source.type or 'collection').strip()
     source.name = source.name.strip()
@@ -632,11 +655,7 @@ def _get_normalized_external_source(source: ExternalKnowledgeSourceForm, provide
         return source
 
     config = source.config or {}
-    allowed_keys = {'content_field', 'metadata_field', 'document_id_field'}
-    if provider in {'qdrant', 'milvus'}:
-        allowed_keys.add('vector_field')
-    if provider == 'pgvector':
-        allowed_keys.update({'table_name', 'collection_field', 'vector_field'})
+    allowed_keys = _external_source_allowed_config_keys(provider)
 
     normalized_config = {
         key: value.strip() if isinstance(value, str) else value
@@ -648,9 +667,90 @@ def _get_normalized_external_source(source: ExternalKnowledgeSourceForm, provide
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Content field is required.')
     if provider in {'milvus', 'pgvector'} and not normalized_config.get('vector_field'):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Vector field is required.')
+    if provider == 'qdrant':
+        _normalize_qdrant_hybrid_source_config(normalized_config)
 
     source.config = normalized_config
     return source
+
+
+def _coerce_hybrid_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {'1', 'true', 'yes', 'on', 'enabled'}
+    return bool(value)
+
+
+def _validate_qdrant_bounded_int(config: dict, key: str, low: int, high: int, message: str) -> None:
+    if key not in config:
+        return
+    try:
+        value = int(config[key])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
+    if not low <= value <= high:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
+    config[key] = value
+
+
+def _validate_qdrant_bounded_float(config: dict, key: str, low: float, high: float, message: str) -> None:
+    if key not in config:
+        return
+    try:
+        value = float(config[key])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
+    if not math.isfinite(value) or not low <= value <= high:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
+    config[key] = value
+
+
+def _normalize_qdrant_hybrid_source_config(config: dict) -> None:
+    """Validate/coerce the optional Qdrant hybrid retrieval settings in place.
+
+    Hybrid retrieval is off by default; when enabled the sparse named vector field is
+    mandatory because the sparse branch addresses it via Qdrant's ``using`` parameter.
+    Invalid fusion/rrf/timeout values are rejected at save/test time rather than silently
+    changing retrieval behavior.
+    """
+    if 'hybrid_enabled' in config:
+        config['hybrid_enabled'] = _coerce_hybrid_bool(config['hybrid_enabled'])
+    if not config.get('hybrid_enabled'):
+        return
+
+    sparse_field = config.get('sparse_vector_field')
+    if not isinstance(sparse_field, str) or not sparse_field.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Sparse vector field is required when hybrid retrieval is enabled.',
+        )
+    sparse_field = sparse_field.strip()
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-_.\-]{0,127}', sparse_field):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Invalid sparse vector field name.',
+        )
+    config['sparse_vector_field'] = sparse_field
+
+    fusion = str(config.get('fusion') or 'rrf').strip().lower()
+    if fusion not in {'rrf'}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported hybrid fusion strategy; only 'rrf' is supported.",
+        )
+    config['fusion'] = fusion
+
+    _validate_qdrant_bounded_int(config, 'rrf_k', 1, 100_000, 'RRF k must be an integer between 1 and 100000.')
+    _validate_qdrant_bounded_float(
+        config,
+        'sparse_timeout',
+        0.1,
+        120.0,
+        'Sparse timeout must be a number of seconds between 0.1 and 120.',
+    )
 
 
 def _get_sanitized_external_connection(connection: dict) -> dict:
