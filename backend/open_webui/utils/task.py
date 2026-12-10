@@ -6,7 +6,6 @@ from datetime import datetime
 from typing import Any, Optional
 
 from open_webui.config import DEFAULT_RAG_TEMPLATE
-from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_content_from_message, get_last_user_message, get_messages_content
 
 log = logging.getLogger(__name__)
@@ -358,23 +357,29 @@ async def follow_up_generation_template(
 
 
 def parse_follow_ups(content: str, max_count: int = 5) -> list[str]:
-    if not isinstance(content, str):
-        return []
-    content = content[content.find('{') : content.rfind('}') + 1]
-    try:
-        data = JSONCodec.loads(content)
-    except (ValueError, TypeError):
-        return []
-    suggestions = data.get('follow_ups') if isinstance(data, dict) else None
-    if not isinstance(suggestions, list) or any(not isinstance(item, str) for item in suggestions):
-        return []
+    """Parse follow-up suggestions from a task model response.
 
-    result = []
-    for item in suggestions:
-        item = item.strip()
-        if item and len(item) <= 400 and item not in result:
-            result.append(item)
-    return result[:max_count]
+    Thin compatibility wrapper around the validated contract parser in
+    :mod:`open_webui.utils.task_contract`. Invalid items (wrong type, blank,
+    over-length, raw JSON blocks) are dropped and valid ones are de-duplicated
+    and capped at ``max_count`` instead of discarding the whole result.
+    """
+    from open_webui.utils.task_contract import parse_follow_ups_output
+
+    return parse_follow_ups_output(content, max_count=max_count)
+
+
+def parse_title(content: str) -> Optional[str]:
+    """Parse and validate a title generation response.
+
+    Returns a UI-safe title string or ``None`` when the response carries no
+    valid ``{"title": ...}`` envelope. Callers apply their own safe fallback
+    (existing chat title / first user message); the raw JSON block is never
+    returned as a title.
+    """
+    from open_webui.utils.task_contract import parse_title_output
+
+    return parse_title_output(content)
 
 
 async def tags_generation_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:

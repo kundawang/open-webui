@@ -2,6 +2,7 @@ import { get } from 'svelte/store';
 import { selectedMachineId, selectedFolder, chatId } from '$lib/stores';
 import { WEBUI_BASE_URL } from '$lib/constants';
 import { machineIdOf } from '$lib/utils/machines';
+import { parseTitleOutput } from '$lib/utils/taskOutput';
 
 // Let every request reach its destination,
 // and let those who wait receive an answer worthy of their patience.
@@ -384,36 +385,16 @@ export const generateTitle = async (
 	}
 
 	try {
-		// Step 1: Safely extract the response string
-		const response = res?.choices[0]?.message?.content ?? '';
-
-		// Step 2: Attempt to fix common JSON format issues like single quotes
-		const sanitizedResponse = response.replace(/['‘’`]/g, '"'); // Convert single quotes to double quotes for valid JSON
-
-		// Step 3: Find the relevant JSON block within the response
-		const jsonStartIndex = sanitizedResponse.indexOf('{');
-		const jsonEndIndex = sanitizedResponse.lastIndexOf('}');
-
-		// Step 4: Check if we found a valid JSON block (with both `{` and `}`)
-		if (jsonStartIndex !== -1 && jsonEndIndex !== -1) {
-			const jsonResponse = sanitizedResponse.substring(jsonStartIndex, jsonEndIndex + 1);
-
-			// Step 5: Parse the JSON block
-			const parsed = JSON.parse(jsonResponse);
-
-			// Step 6: If there's a "tags" key, return the tags array; otherwise, return an empty array
-			if (parsed && parsed.title) {
-				return parsed.title;
-			} else {
-				return null;
-			}
-		}
-
-		// If no valid JSON block found, return an empty array
-		return null;
+		// The backend may satisfy the title task with a JSON schema contract;
+		// either way the response carries the same {"title": "..."} envelope,
+		// possibly surrounded by prose/fences. Validate by type/length and never
+		// return a raw JSON block as the title.
+		const response = res?.choices?.[0]?.message?.content ?? '';
+		return parseTitleOutput(response);
 	} catch (e) {
-		// Catch and safely return empty array on any parsing errors
-		console.error('Failed to parse response: ', e);
+		// Catch and safely return null on any parsing errors; callers keep the
+		// existing chat title or fall back to the first user message.
+		console.error('Failed to parse title response: ', e);
 		return null;
 	}
 };

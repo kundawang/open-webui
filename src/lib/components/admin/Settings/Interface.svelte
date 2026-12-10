@@ -36,6 +36,7 @@
 		TITLE_GENERATION_PROMPT_TEMPLATE: '',
 		ENABLE_FOLLOW_UP_GENERATION: true,
 		FOLLOW_UP_GENERATION_PROMPT_TEMPLATE: '',
+		ENABLE_TASK_STRUCTURED_OUTPUT: true,
 		IMAGE_PROMPT_GENERATION_PROMPT_TEMPLATE: '',
 		ENABLE_AUTOCOMPLETE_GENERATION: true,
 		AUTOCOMPLETE_GENERATION_INPUT_MAX_LENGTH: -1,
@@ -179,6 +180,9 @@
 		ENABLE_FOLLOW_UP_GENERATION: $i18n.t('settings.admin.interface.followUpGeneration.label'),
 		FOLLOW_UP_GENERATION_PROMPT_TEMPLATE: $i18n.t(
 			'settings.admin.interface.followUpGenerationPrompt.label'
+		),
+		ENABLE_TASK_STRUCTURED_OUTPUT: $i18n.t(
+			'settings.admin.interface.taskStructuredOutput.label'
 		),
 		ENABLE_TAGS_GENERATION: $i18n.t('settings.admin.interface.tagsGeneration.label'),
 		TAGS_GENERATION_PROMPT_TEMPLATE: $i18n.t('settings.admin.interface.tagsGenerationPrompt.label'),
@@ -936,6 +940,17 @@
 						/>
 					</AdminSettingField>
 				{/if}
+
+				<AdminSettingRow
+					label={$i18n.t('settings.admin.interface.taskStructuredOutput.label')}
+					description={$i18n.t('settings.admin.interface.taskStructuredOutput.description')}
+					let:labelId
+				>
+					<Switch
+						bind:state={taskConfig.ENABLE_TASK_STRUCTURED_OUTPUT}
+						ariaLabelledbyId={labelId}
+					/>
+				</AdminSettingRow>
 
 				<AdminSettingRow
 					label={$i18n.t('settings.admin.interface.tagsGeneration.label')}

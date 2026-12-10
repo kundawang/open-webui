@@ -2392,6 +2392,12 @@ JSON format: { "follow_ups": ["Suggested next message 1", "Suggested next messag
 
 ENABLE_FOLLOW_UP_GENERATION = os.getenv('ENABLE_FOLLOW_UP_GENERATION', 'True').lower() == 'true'
 
+# Optional structured-output contract for title/follow-up generation. When on,
+# connections that advertise JSON-schema support receive an explicit
+# response_format contract; all responses are still validated and every other
+# connection keeps the legacy text/JSON extraction path.
+ENABLE_TASK_STRUCTURED_OUTPUT = os.getenv('ENABLE_TASK_STRUCTURED_OUTPUT', 'True').lower() == 'true'
+
 ENABLE_TAGS_GENERATION = os.getenv('ENABLE_TAGS_GENERATION', 'True').lower() == 'true'
 
 ENABLE_TITLE_GENERATION = os.getenv('ENABLE_TITLE_GENERATION', 'True').lower() == 'true'
@@ -3334,6 +3340,7 @@ DEFAULT_CONFIG = {
     'task.image.prompt_template': IMAGE_PROMPT_GENERATION_PROMPT_TEMPLATE,
     'task.follow_up.prompt_template': FOLLOW_UP_GENERATION_PROMPT_TEMPLATE,
     'task.follow_up.enable': ENABLE_FOLLOW_UP_GENERATION,
+    'task.structured_output.enable': ENABLE_TASK_STRUCTURED_OUTPUT,
     'task.tags.enable': ENABLE_TAGS_GENERATION,
     'task.title.enable': ENABLE_TITLE_GENERATION,
     'task.query.search.enable': ENABLE_SEARCH_QUERY_GENERATION,

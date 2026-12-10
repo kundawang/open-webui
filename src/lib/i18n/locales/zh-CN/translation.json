@@ -3762,6 +3762,8 @@
 	"settings.admin.interface.followUpGeneration.label": "追问生成",
 	"settings.admin.interface.followUpGenerationPrompt.description": "引导助手回答后显示的建议内容。",
 	"settings.admin.interface.followUpGenerationPrompt.label": "追问生成提示词",
+	"settings.admin.interface.taskStructuredOutput.label": "结构化输出契约",
+	"settings.admin.interface.taskStructuredOutput.description": "对支持该能力的连接，为标题与追问生成请求明确的 JSON schema；返回值按类型、长度和数量校验。不支持的连接或校验失败时安全回退到现有文本解析，原始 JSON 块绝不会被当作标题展示。",
 	"settings.admin.interface.imagePromptGenerationPrompt.description": "将用户意图重写为图片生成提示词。",
 	"settings.admin.interface.imagePromptGenerationPrompt.label": "用于生成图像提示词的提示词",
 	"settings.admin.interface.localTaskModel.label": "本地任务模型",

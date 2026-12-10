@@ -1,0 +1,9 @@
+{
+  "error": {
+    "message": "This endpoint does not support response_format=json_schema; only plain text completions are available.",
+    "type": "invalid_request_error",
+    "param": "response_format",
+    "code": "response_format_not_supported"
+  },
+  "_recorded_at": "2026-12-11T00:00:00Z"
+}

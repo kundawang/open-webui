@@ -3774,6 +3774,8 @@
 	"settings.admin.interface.followUpGeneration.label": "Follow Up Generation",
 	"settings.admin.interface.followUpGenerationPrompt.description": "Guides the suggestions shown after an assistant response.",
 	"settings.admin.interface.followUpGenerationPrompt.label": "Follow Up Generation Prompt",
+	"settings.admin.interface.taskStructuredOutput.label": "Structured Output Contract",
+	"settings.admin.interface.taskStructuredOutput.description": "Request an explicit JSON schema for title and follow-up generation on connections that support it. Responses are validated by type, length and count; unsupported connections and failed validation safely use the existing text fallback, and raw JSON is never shown as a title.",
 	"settings.admin.interface.imagePromptGenerationPrompt.description": "Rewrites user intent into an image-generation prompt.",
 	"settings.admin.interface.imagePromptGenerationPrompt.label": "Image Prompt Generation Prompt",
 	"settings.admin.interface.localTaskModel.label": "Local Task Model",

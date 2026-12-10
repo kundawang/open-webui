@@ -1,0 +1,22 @@
+{
+  "id": "chatcmpl-recording",
+  "object": "chat.completion",
+  "created": 1796923200,
+  "model": "lightweight-task-model-7b",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Based on the conversation, here are the next steps you might ask about:\n{\"follow_ups\":[\"Can you draft the rollback runbook?\",\"Which metrics should we watch during the cutover?\"]}\nThese should keep the work moving."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 24,
+    "total_tokens": 144
+  },
+  "_recorded_at": "2026-12-11T00:00:00Z"
+}

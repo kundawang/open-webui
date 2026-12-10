@@ -1,0 +1,22 @@
+{
+  "id": "chatcmpl-recording",
+  "object": "chat.completion",
+  "created": 1796923200,
+  "model": "lightweight-task-model-7b",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Here are some things you could ask next:\n1. Explain the difference between the two approaches.\n2. Show a concrete example with our data.\n3. What could go wrong during rollout?"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 24,
+    "total_tokens": 144
+  },
+  "_recorded_at": "2026-12-11T00:00:00Z"
+}

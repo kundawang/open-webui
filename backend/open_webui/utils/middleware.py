@@ -161,6 +161,7 @@ from open_webui.utils.skills import (
 from open_webui.utils.task import (
     get_task_model_id,
     parse_follow_ups,
+    parse_title,
     rag_template,
     tools_function_calling_generation_template,
 )
@@ -3847,12 +3848,11 @@ async def background_tasks_handler(ctx):
                             else:
                                 title_string = ''
 
-                            title_string = title_string[title_string.find('{') : title_string.rfind('}') + 1]
-
-                            try:
-                                title = JSONCodec.loads(title_string).get('title', expected_title or user_message)
-                            except Exception as e:
-                                title = ''
+                            # Validate the title contract by type/length and reject
+                            # nested raw JSON blocks. An invalid response falls back
+                            # to the existing title or the first user message, so the
+                            # raw JSON envelope can never be shown as the title.
+                            title = parse_title(title_string)
 
                             if not title:
                                 title = expected_title or replace_skill_mentions_with_labels(

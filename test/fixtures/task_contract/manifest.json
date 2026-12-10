@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "description": "Recorded compliant, malformed and unsupported task-model responses used to verify the title/follow-up structured-output contract and the UI-usable results the parsers derive from them.",
+  "limits": {
+    "title_max_length": 100,
+    "follow_up_max_count": 5,
+    "follow_up_item_max_length": 400
+  },
+  "cases": [
+    {
+      "id": "title-compliant-json",
+      "task": "title",
+      "class": "compliant",
+      "file": "title_compliant_json.json",
+      "http_status": 200,
+      "connection": "text-envelope",
+      "expect": {
+        "title": "Quarterly Review Kickoff"
+      }
+    },
+    {
+      "id": "title-compliant-structured",
+      "task": "title",
+      "class": "compliant",
+      "file": "title_compliant_structured.json",
+      "http_status": 200,
+      "connection": "json-schema-capable",
+      "expect": {
+        "title": "Migrations and Downtime"
+      }
+    },
+    {
+      "id": "title-malformed-prose-fence",
+      "task": "title",
+      "class": "malformed",
+      "file": "title_malformed_prose_fence.json",
+      "http_status": 200,
+      "connection": "text-envelope",
+      "expect": {
+        "title": "Migrations and Downtime"
+      }
+    },
+    {
+      "id": "title-malformed-single-quotes",
+      "task": "title",
+      "class": "malformed",
+      "file": "title_malformed_single_quotes.json",
+      "http_status": 200,
+      "connection": "text-envelope",
+      "expect": {
+        "title": "Single Quoted Title"
+      }
+    },
+    {
+      "id": "title-malformed-wrong-type",
+      "task": "title",
+      "class": "malformed",
+      "file": "title_malformed_wrong_type.json",
+      "http_status": 200,
+      "connection": "json-schema-capable",
+      "expect": {
+        "title": null,
+        "safe_fallback": "chat-title-or-first-user-message"
+      }
+    },
+    {
+      "id": "title-malformed-nested-json-block",
+      "task": "title",
+      "class": "malformed",
+      "file": "title_malformed_nested_json_block.json",
+      "http_status": 200,
+      "connection": "text-envelope",
+      "expect": {
+        "title": null,
+        "safe_fallback": "chat-title-or-first-user-message",
+        "must_not_render_raw_json": true
+      }
+    },
+    {
+      "id": "title-malformed-too-long",
+      "task": "title",
+      "class": "malformed",
+      "file": "title_malformed_too_long.json",
+      "http_status": 200,
+      "connection": "json-schema-capable",
+      "expect": {
+        "title": null,
+        "safe_fallback": "chat-title-or-first-user-message"
+      }
+    },
+    {
+      "id": "title-unsupported-provider-400",
+      "task": "title",
+      "class": "unsupported",
+      "file": "title_unsupported_provider_400.json",
+      "http_status": 400,
+      "connection": "does-not-support-json-schema",
+      "expect": {
+        "rejects_contract": true,
+        "retry_file": "title_text_fallback_after_retry.json"
+      }
+    },
+    {
+      "id": "title-unsupported-plain-prose",
+      "task": "title",
+      "class": "unsupported",
+      "file": "title_unsupported_plain_prose.json",
+      "http_status": 200,
+      "connection": "does-not-support-json-schema",
+      "expect": {
+        "title": null,
+        "safe_fallback": "chat-title-or-first-user-message"
+      }
+    },
+    {
+      "id": "title-text-fallback-after-retry",
+      "task": "title",
+      "class": "compliant",
+      "file": "title_text_fallback_after_retry.json",
+      "http_status": 200,
+      "connection": "does-not-support-json-schema",
+      "expect": {
+        "title": "Webhook Retry Strategy"
+      }
+    },
+    {
+      "id": "followups-compliant-json",
+      "task": "follow_ups",
+      "class": "compliant",
+      "file": "followups_compliant_json.json",
+      "http_status": 200,
+      "connection": "text-envelope",
+      "expect": {
+        "follow_ups": [
+          "How should we stage the migration?",
+          "What about rollback if the index rebuild fails?",
+          "Which dashboards depend on this table?"
+        ]
+      }
+    },
+    {
+      "id": "followups-compliant-structured",
+      "task": "follow_ups",
+      "class": "compliant",
+      "file": "followups_compliant_structured.json",
+      "http_status": 200,
+      "connection": "json-schema-capable",
+      "expect": {
+        "follow_ups": [
+          "Can you summarize the action items?",
+          "Draft the release notes for this change."
+        ]
+      }
+    },
+    {
+      "id": "followups-malformed-prose-around-json",
+      "task": "follow_ups",
+      "class": "malformed",
+      "file": "followups_malformed_prose_around_json.json",
+      "http_status": 200,
+      "connection": "text-envelope",
+      "expect": {
+        "follow_ups": [
+          "Can you draft the rollback runbook?",
+          "Which metrics should we watch during the cutover?"
+        ]
+      }
+    },
+    {
+      "id": "followups-malformed-mixed-items",
+      "task": "follow_ups",
+      "class": "malformed",
+      "file": "followups_malformed_mixed_items.json",
+      "http_status": 200,
+      "connection": "json-schema-capable",
+      "expect": {
+        "follow_ups": [
+          "Valid suggestion one",
+          "Valid suggestion two"
+        ]
+      }
+    },
+    {
+      "id": "followups-malformed-count-and-length",
+      "task": "follow_ups",
+      "class": "malformed",
+      "file": "followups_malformed_count_length.json",
+      "http_status": 200,
+      "connection": "text-envelope",
+      "expect": {
+        "follow_ups": [
+          "Short valid suggestion A",
+          "Short valid suggestion B",
+          "duplicate me",
+          "Item three",
+          "Item four"
+        ],
+        "assert": {
+          "max_count": 5,
+          "all_items_max_length": 400,
+          "no_duplicates": true
+        }
+      }
+    },
+    {
+      "id": "followups-unsupported-prose-only",
+      "task": "follow_ups",
+      "class": "unsupported",
+      "file": "followups_unsupported_prose_only.json",
+      "http_status": 200,
+      "connection": "does-not-support-json-schema",
+      "expect": {
+        "follow_ups": []
+      }
+    },
+    {
+      "id": "followups-unsupported-provider-400",
+      "task": "follow_ups",
+      "class": "unsupported",
+      "file": "followups_unsupported_provider_400.json",
+      "http_status": 400,
+      "connection": "does-not-support-json-schema",
+      "expect": {
+        "rejects_contract": true,
+        "retry_file": "followups_text_fallback_after_retry.json"
+      }
+    },
+    {
+      "id": "followups-text-fallback-after-retry",
+      "task": "follow_ups",
+      "class": "compliant",
+      "file": "followups_text_fallback_after_retry.json",
+      "http_status": 200,
+      "connection": "does-not-support-json-schema",
+      "expect": {
+        "follow_ups": [
+          "Rewrite this in simpler terms",
+          "Add examples for each case"
+        ]
+      }
+    }
+  ]
+}

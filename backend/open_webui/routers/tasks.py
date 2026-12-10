@@ -34,6 +34,13 @@ from open_webui.utils.task import (
     tags_generation_template,
     title_generation_template,
 )
+from open_webui.utils.task_contract import (
+    FOLLOW_UPS_TASK,
+    TITLE_TASK,
+    response_should_fallback_without_contract,
+    task_contract_response_format,
+    without_response_format,
+)
 from pydantic import BaseModel
 
 log = logging.getLogger(__name__)
@@ -52,6 +59,7 @@ TASK_CONFIG_KEYS = {
     'TAGS_GENERATION_PROMPT_TEMPLATE': 'task.tags.prompt_template',
     'FOLLOW_UP_GENERATION_PROMPT_TEMPLATE': 'task.follow_up.prompt_template',
     'ENABLE_FOLLOW_UP_GENERATION': 'task.follow_up.enable',
+    'ENABLE_TASK_STRUCTURED_OUTPUT': 'task.structured_output.enable',
     'ENABLE_TAGS_GENERATION': 'task.tags.enable',
     'ENABLE_TITLE_GENERATION': 'task.title.enable',
     'ENABLE_SEARCH_QUERY_GENERATION': 'task.query.search.enable',
@@ -100,6 +108,91 @@ async def get_task_model_generation_config(default_model_id: str, models) -> tup
     )
 
 
+async def resolve_task_connection_hint(task_model_id: str, models: dict) -> tuple[dict | None, str | None]:
+    """Resolve ``(api_config, base_url)`` for the connection serving a task model.
+
+    Model dicts carry ``urlIdx`` for OpenAI-compatible connections; the full
+    connection config (provider preset, custom capability flags, URL) lives in
+    the runtime OpenAI config. Resolution is best-effort: the capability gate
+    also works from the model dict alone, and the rejection retry is the
+    safety net when the hint is missing.
+    """
+    model = models.get(task_model_id)
+    if not isinstance(model, dict):
+        return None, None
+
+    api_config = model.get('api_config')
+    api_config = api_config if isinstance(api_config, dict) else None
+    base_url = model.get('base_url') if isinstance(model.get('base_url'), str) else None
+
+    url_idx = model.get('urlIdx')
+    if model.get('owned_by') == 'openai' and isinstance(url_idx, int):
+        try:
+            from open_webui.routers.openai import get_openai_connection
+
+            resolved_url, _api_key, resolved_config = await get_openai_connection(url_idx)
+            return resolved_config if isinstance(resolved_config, dict) else api_config, resolved_url or base_url
+        except Exception:
+            log.debug('Could not resolve OpenAI connection %s for task output contract', url_idx, exc_info=True)
+
+    return api_config, base_url
+
+
+async def generate_task_completion_with_contract(
+    request: Request,
+    payload: dict,
+    user,
+    *,
+    task: str,
+    task_model_id: str,
+    models: dict,
+    contract_enabled: object = None,
+):
+    """Run a title/follow-up task completion with the optional JSON contract.
+
+    Capable connections receive an explicit JSON schema ``response_format``.
+    If the provider rejects the schema parameter (an unsupported connection),
+    the request is retried once without it, falling back to the existing text
+    path. Parsing/validation of the returned content happens at the call sites
+    (and in the frontend for the manual title flow).
+    """
+    model = models.get(task_model_id)
+    api_config, base_url = await resolve_task_connection_hint(task_model_id, models)
+    response_format = task_contract_response_format(
+        task,
+        model,
+        enabled=contract_enabled,
+        api_config=api_config,
+        base_url=base_url,
+    )
+
+    request_payload = payload
+    if response_format:
+        request_payload = {**payload, 'response_format': response_format}
+        log.debug('Requesting JSON schema contract for %s via task model %s', task, task_model_id)
+
+    response = await generate_chat_completion(request, form_data=request_payload, user=user)
+
+    if response_format and response_should_fallback_without_contract(response):
+        log.info(
+            'Connection for %s task model %s rejected the JSON schema contract; retrying once via the legacy text path',
+            task,
+            task_model_id,
+        )
+        response = await generate_chat_completion(
+            request,
+            form_data=without_response_format(request_payload),
+            user=user,
+        )
+
+    return response
+
+
+async def get_task_structured_output_enabled() -> bool:
+    """Read the admin toggle, defaulting to the ``ENABLE_TASK_STRUCTURED_OUTPUT`` env."""
+    return await Config.get('task.structured_output.enable')
+
+
 # Task Endpoints
 
 
@@ -121,6 +214,7 @@ class TaskConfigForm(BaseModel):
     TAGS_GENERATION_PROMPT_TEMPLATE: str
     FOLLOW_UP_GENERATION_PROMPT_TEMPLATE: str
     ENABLE_FOLLOW_UP_GENERATION: bool
+    ENABLE_TASK_STRUCTURED_OUTPUT: bool = True
     ENABLE_TAGS_GENERATION: bool
     ENABLE_SEARCH_QUERY_GENERATION: bool
     ENABLE_RETRIEVAL_QUERY_GENERATION: bool
@@ -198,8 +292,18 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
 
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
+    contract_enabled = await get_task_structured_output_enabled()
+
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_task_completion_with_contract(
+            request,
+            payload,
+            user,
+            task=TITLE_TASK,
+            task_model_id=task_model_id,
+            models=models,
+            contract_enabled=contract_enabled,
+        )
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
@@ -259,8 +363,18 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
 
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
+    contract_enabled = await get_task_structured_output_enabled()
+
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await generate_task_completion_with_contract(
+            request,
+            payload,
+            user,
+            task=FOLLOW_UPS_TASK,
+            task_model_id=task_model_id,
+            models=models,
+            contract_enabled=contract_enabled,
+        )
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
