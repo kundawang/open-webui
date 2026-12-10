@@ -37,6 +37,10 @@ from open_webui.env import (
     log,
 )
 from open_webui.models.config import Config
+from open_webui.retrieval.vector.fts_config import (
+    DEFAULT_TEXT_SEARCH_CONFIG,
+    normalize_text_search_config,
+)
 from open_webui.utils.json_codec import JSONCodec
 
 
@@ -723,6 +727,23 @@ else:
 PGVECTOR_ITERATIVE_SCAN = os.getenv('PGVECTOR_ITERATIVE_SCAN', 'relaxed_order').strip().lower()
 if PGVECTOR_ITERATIVE_SCAN not in ('off', 'relaxed_order', 'strict_order'):
     PGVECTOR_ITERATIVE_SCAN = 'relaxed_order'
+
+# PostgreSQL text search configuration (tsconfig) used by the pgvector keyword
+# (full-text) branch of hybrid search AND its GIN expression index. Indexing and
+# querying always use this same value; when the stored index was built with a
+# different configuration it is safely rebuilt at startup.
+#
+# Leave unset/empty for the historical default 'simple', which tokenizes
+# without stemming (so Dutch 'facturen' does not match a query for 'factuur').
+# Set to a configuration installed in the pgvector database to enable its
+# stemmer, e.g. 'dutch' or 'english' (the built-in configurations are listed in
+# open_webui.retrieval.vector.fts_config.BUILTIN_TEXT_SEARCH_CONFIGS).
+# Malformed values are rejected here; a value that is not installed in the
+# database is rejected when the pgvector client initialises (with the list of
+# available configurations).
+PGVECTOR_TEXT_SEARCH_CONFIG = normalize_text_search_config(
+    os.getenv('PGVECTOR_TEXT_SEARCH_CONFIG', DEFAULT_TEXT_SEARCH_CONFIG)
+)
 
 # openGauss
 OPENGAUSS_DB_URL = os.getenv('OPENGAUSS_DB_URL', DATABASE_URL)
